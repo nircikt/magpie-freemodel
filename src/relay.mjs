@@ -53,7 +53,7 @@ async function bodyTextOf(input, init) {
   return ""
 }
 
-export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog } = {}) {
+export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
   return async function relayFetch(input, init = {}) {
     let auth = null
     try {
@@ -109,66 +109,119 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog } =
 
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
 
-    let res
-    try {
-      res = await fetchImpl(`${BASE}/chat/completions${search}`, {
-        method: "POST",
-        headers,
-        body: outBody,
-        signal,
-        redirect: "manual",
-      })
-    } catch (error) {
-      if (signal?.aborted) return errorResponse(499, CODES.clientCanceled, "客户端已取消请求")
-      return errorResponse(503, CODES.upstreamUnavailable, `连接 freemodel.in 失败：${error?.message ?? error}`)
+    // 统一响应处理：重试 / 错误映射 / 透传
+    // 实测坑：freemodel.in 的 glm-5.3-flash 等线路过载时返回 200 + {"error":{code:"empty_answer"}}
+    // （非流式与流式都是这个 JSON 错误体，流式时 content-type 是 application/json 而不是 text/event-stream），
+    // 客户端会误判成「200 但没有回答」。这里识别它并重试一次，再失败就返回明确错误。
+    const sleep = sleepImpl
+
+    async function send(attempt = 1) {
+      let res
+      try {
+        res = await fetchImpl(`${BASE}/chat/completions${search}`, {
+          method: "POST",
+          headers,
+          body: outBody,
+          signal,
+          redirect: "manual",
+        })
+      } catch (error) {
+        if (signal?.aborted) return errorResponse(499, CODES.clientCanceled, "客户端已取消请求")
+        if (attempt < 2) {
+          await sleep(1200)
+          return send(attempt + 1)
+        }
+        return errorResponse(503, CODES.upstreamUnavailable, `连接 freemodel.in 失败：${error?.message ?? error}`)
+      }
+
+      const ctype = String(res.headers.get("content-type") || "")
+      const isSse = /text\/event-stream/i.test(ctype)
+
+      // 真 SSE 且 2xx：原样透传，不读流
+      if (isSse && res.ok) return res
+
+      const textBody = await res.text().catch(() => "")
+      let parsed = null
+      try {
+        parsed = textBody ? JSON.parse(textBody) : null
+      } catch {
+        parsed = null
+      }
+      const code = String(parsed?.error?.code ?? "")
+      const message = String(parsed?.error?.message ?? textBody ?? "").slice(0, 400)
+
+      // 上游过载空答案：200 或流式空体都算
+      const emptyAnswer = code === "empty_answer"
+        || code === "overloaded_error"
+        || /no answer|no response|no content|returned no answer/i.test(message)
+      if (emptyAnswer) {
+        if (attempt < 2) {
+          await sleep(2500)
+          return send(attempt + 1)
+        }
+        return errorResponse(
+          429,
+          "empty_answer",
+          `模型 ${model} 的上游线路当前无响应（FreeModel 过载：${message || "empty_answer"}），10 秒后会自动重试`,
+          { retry_after: 10 },
+        )
+      }
+
+      // 上游 5xx：重试一次再透传
+      if (res.status >= 500 && attempt < 2) {
+        await sleep(1500)
+        return send(attempt + 1)
+      }
+
+      // HTTP 200 但带 error 体（其它情况）
+      if (res.status === 200 && parsed?.error) {
+        return errorResponse(502, "upstream_error", `FreeModel 返回了错误体（HTTP 200）：${message}`)
+      }
+
+      if (res.ok) {
+        return new Response(textBody, {
+          status: 200,
+          headers: { "content-type": ctype || "application/json; charset=utf-8" },
+        })
+      }
+
+      if (res.status === 401) {
+        return errorResponse(401, CODES.sessionExpired, `FreeModel 不认这个 Key（可能被吊销/轮换）：${message}`)
+      }
+
+      if (res.status === 403 && code === CODES.telegramRequired) {
+        return errorResponse(
+          429,
+          CODES.telegramRequired,
+          "FreeModel 要求先完成 Telegram 验证才解锁每月 100 万免费 tokens："
+            + "打开插件工具 `unlock` 拿验证深链（@FreeModels_bbot），验证后本插件自动恢复。",
+          { retry_after: 60 },
+        )
+      }
+
+      if (res.status === 403 && code === "upgrade_required") {
+        return errorResponse(
+          429,
+          "upgrade_required",
+          `模型 ${model} 不在免费档（免费档只有 GPT-6.2 Astra / GPT-6 Luna / Claude Haiku 5.5 / GLM-5.3 Flash / DeepSeek V4.1 Flash / Grok 4.7）：${message}`,
+          { retry_after: 300 },
+        )
+      }
+
+      if (res.status === 429) {
+        return errorResponse(429, CODES.rateLimited, `FreeModel 限流（免费档 30 RPM / 400K TPM / 3 并发）：${message}`, {
+          retry_after: Number(res.headers.get("retry-after")) || 5,
+        })
+      }
+
+      if (res.status === 402) {
+        return errorResponse(429, CODES.rateLimited, `FreeModel 额度不足：${message}`, { retry_after: 60 })
+      }
+
+      return jsonResponse(res.status, parsed ?? { error: { message, type: "freemodel_error", code: "upstream_error" } })
     }
 
-    if (res.ok) return res  // 200/2xx：原样透传（含 SSE 流）
-
-    const textBody = await res.text().catch(() => "")
-    let parsed = null
-    try {
-      parsed = textBody ? JSON.parse(textBody) : null
-    } catch {
-      parsed = null
-    }
-    const code = String(parsed?.error?.code ?? "")
-    const message = String(parsed?.error?.message ?? textBody ?? "").slice(0, 400)
-
-    if (res.status === 401) {
-      return errorResponse(401, CODES.sessionExpired, `FreeModel 不认这个 Key（可能被吊销/轮换）：${message}`)
-    }
-
-    if (res.status === 403 && code === CODES.telegramRequired) {
-      return errorResponse(
-        429,
-        CODES.telegramRequired,
-        "FreeModel 要求先完成 Telegram 验证才解锁每月 100 万免费 tokens："
-          + "打开插件工具 `unlock` 拿验证深链（@FreeModels_bbot），验证后本插件自动恢复。",
-        { retry_after: 60 },
-      )
-    }
-
-    if (res.status === 403 && code === "upgrade_required") {
-      return errorResponse(
-        429,
-        "upgrade_required",
-        `模型 ${model} 不在免费档（免费档只有 GPT-6.2 Astra / GPT-6 Luna / Claude Haiku 5.5 / GLM-5.3 Flash / DeepSeek V4.1 Flash / Grok 4.7）：${message}`,
-        { retry_after: 300 },
-      )
-    }
-
-    if (res.status === 429) {
-      return errorResponse(429, CODES.rateLimited, `FreeModel 限流（免费档 30 RPM / 400K TPM / 3 并发）：${message}`, {
-        retry_after: Number(res.headers.get("retry-after")) || 5,
-      })
-    }
-
-    if (res.status === 402) {
-      return errorResponse(429, CODES.rateLimited, `FreeModel 额度不足：${message}`, { retry_after: 60 })
-    }
-
-    return jsonResponse(res.status, parsed ?? { error: { message, type: "freemodel_error", code: "upstream_error" } })
+    return send()
   }
 }
 
@@ -203,3 +256,4 @@ export function createCatalog({ fetchImpl = globalThis.fetch, ttlMs = 10 * 60_00
 
   return { read, current: () => cache.models }
 }
+

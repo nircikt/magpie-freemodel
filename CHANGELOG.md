@@ -62,3 +62,16 @@
   `buildUsage` 正常返回 windows），并全仓扫过一遍没有其它 `window.` / `document.` / `localStorage` 引用。
 - **实测**：`usage` → `999,412 / 1,000,000 剩余`、`resetsAt 2026-12-31`；
   `checkin` → `done · 本月剩余 999,412 / 1,000,000 tokens（100%），每 30 天自动刷新`。
+
+## 0.2.2 — 2026-12-07（修：GLM 等上游「200 但没有回答」）
+
+- **现象**：GUI 测试模型报 `glm-5.3-flash 通过 OpenAI 协议没有响应: 200 · The model returned no answer this time`。
+- **根因（直连上游确诊，非本插件问题）**：freemodel.in 的 `glm-5.3-flash` 线路 2026-12-07 当日在过载/故障：
+  非流式与流式都返回 `200 + {"error":{"code":"empty_answer","type":"overloaded_error"}}`（流式时 content-type 是
+  application/json 而不是 text/event-stream），有时直接挂起 40 秒+。同一时刻其它 5 个模型全部正常。
+- **修复**：relay 统一响应处理重构——
+  - 识别 `empty_answer` / `overloaded_error` / "no answer"（无论 200 还是流式空体），**自动重试 1 次**；
+  - 重试仍失败 → 返回 `429 empty_answer` + `retry_after:10`，客户端看到明确原因而不是「200 但没内容」；
+  - 上游 5xx 与连接失败也各自动重试 1 次；
+  - 真 SSE 仍原样透传，不读流。
+- **回归测试**：新增「relay 识别 200 空答案并重试后报 429」与「relay 正常 200 透传内容」，12/12 通过。

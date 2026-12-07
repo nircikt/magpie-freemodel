@@ -9,6 +9,7 @@ import { formToken, pickApiKey, pickReferralLink } from "../src/http.mjs"
 import { telegramLink, keyOf, parseCookieString, pickEmail } from "../src/auth.mjs"
 import { modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
 import { buildUsage } from "../src/usage.mjs"
+import { createRelay } from "../src/relay.mjs"
 
 // ---- 造一张带“缺口”的 PNG，验证解码 + 求解 ----
 function crc32(buf) {
@@ -151,6 +152,45 @@ test("usage 钩子在无浏览器环境下不抛错", () => {
   assert.equal(usage.windows[0].amount, 250)
   const unverified = buildUsage({ auth: { ...auth, metadata: { email: "a@b.c" } } })
   assert.equal(unverified.windows[0].name, "免费额度（未解锁）")
+})
+
+// 回归：上游 200 + {"error":{code:"empty_answer"}}（GLM 线路过载）不能再当成功透传
+test("relay 识别 200 空答案并重试后报 429", async () => {
+  const empty = JSON.stringify({ error: { message: "The model returned no answer this time. Please retry.", type: "overloaded_error", code: "empty_answer" } })
+  let calls = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      calls += 1
+      return new Response(empty, { status: 200, headers: { "content-type": "application/json" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3-flash", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(calls, 2, "应重试一次")
+  assert.equal(res.status, 429)
+  const body = await res.json()
+  assert.equal(body.error.code, "empty_answer")
+  assert.match(body.error.message, /模型 glm-5\.3-flash 的上游线路当前无响应/)
+})
+
+// 回归：正常 200 响应原样透传
+test("relay 正常 200 透传内容", async () => {
+  const ok = JSON.stringify({ id: "x", choices: [{ message: { content: "HI" } }] })
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async () => new Response(ok, { status: 200, headers: { "content-type": "application/json" } }),
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6-luna", messages: [] }),
+  })
+  assert.equal(res.status, 200)
+  assert.deepEqual(await res.json(), JSON.parse(ok))
 })
 
 
