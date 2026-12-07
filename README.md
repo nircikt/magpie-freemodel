@@ -1,4 +1,4 @@
-# magpie-FreeModel
+# FreeModel
 
 把 **freemodel.in** 整个搬进 magpie：登录、反代、额度、活动、邀请返利、KEY 管理、批量注册，一个插件全包。
 

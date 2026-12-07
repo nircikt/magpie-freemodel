@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.4 — 2026-12-07（改名 + 修图标）
+
+- **显示名 `magpie-FreeModel` → `FreeModel`**（`package.json` 的 `magpie.name`；provider 名本来就是 FreeModel）。
+- **修好图标**：原 `magpie.icon` 的 SVG 里 `font-weight="700 text-anchor="middle"` 少了一个引号，
+  整个 `data:image/svg+xml` 不是合法 XML（浏览器/宿主一律按「加载失败」处理 ⇒ 插件卡片空白无图标）。
+  换成合法 SVG（圆角渐变方块 + 白色 FM），`src/context.mjs` 的 `ICON` 同步。
+- 复现/回归检测：把 `magpie.icon` 的 base64 解码后喂给严格 XML 解析器，必须无异常。
+
 ## 0.2.0 — 2026-12-07（新增浏览器授权登录）
 
 - 新增登录方式 **「浏览器授权（Google 登录 / 已登录会话导入）」**：粘贴 `fm_` 密钥**或**整行 Cookie
