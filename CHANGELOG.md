@@ -20,3 +20,14 @@
 - 登录：`POST /login` → 302 `/dashboard`；错密码返回 `These credentials do not match our records.`
 - `/v1/models` 未验证也可用（24 个模型）；`/v1/chat/completions` 未验证返回 403 `telegram_verification_required`。
 - 一次性邮箱域被拒：`Temporary or disposable email domains are strictly not allowed.`
+
+## 0.1.1 — 2026-12-07（装进 magpie 后实测修正）
+
+- `fm_` 密钥登录只能调 `/v1`；额度/用量/邀请/Key 管理需要 Laravel 会话（cookies）。
+  只用密钥登录时这些工具改为返回 `needsSession` + 操作提示，**不再假装成功**。
+- `/api/telegram/status` 无会话时返回 `{"success":false,"error":"User not found"}`（不是 401），
+  `telegramStatus()` 现在识别这个形状并抛 `session_required`。
+- 实测通过 `magpie plugin login freemodel` 两种方式登录成功；`magpie provider freemodel`
+  暴露 6 个模型（`freemodel/claude-haiku-5.5` 等）；网关 `/v1/models` 可见。
+- 网关调用 `freemodel/gpt-6-luna` → 429 `telegram_verification_required`（预期：账号未做 TG 验证），
+  说明反代 + 错误翻译链路通。
