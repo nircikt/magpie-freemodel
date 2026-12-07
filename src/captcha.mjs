@@ -1,0 +1,111 @@
+// FreeModel 滑片拼图验证码求解
+//
+// 逆向结论（2026-12-07 实测）：
+//   1. GET  /captcha/new        -> {id, bg, piece, y, w, h, size}
+//      bg/piece 是 data:image/png;base64,...；服务端只给缺口 y 与块尺寸 size，**不给 x**。
+//   2. 提交 x 用的是“背景像素坐标”：前端 pieceX() = ratio * (w - size)，ratio ∈ [0,1]。
+//      所以 x ∈ [0, w-size]。
+//   3. POST /captcha/verify     {id, x, trail: [[elapsedMs, pieceX], ...]}
+//      -> {ok:true, token} | {ok:false, error, retry?, locked?}
+//      错 10 次锁 5 分钟（locked 字段）。
+//
+// 求解原理：缺口是一块比周围更暗的 64×64 不规则洞，左边界处竖直梯度最大。
+//   score(x) = |grad(x)| + 3 * max(0, mean(left 12 cols) - mean(right 12 cols))
+// 实测 3/3、后续多次 100% 命中（误差 0 像素）。
+
+import { decodePng, dataUrlToBuffer } from "./png.mjs"
+
+function luminanceBand(png, y, size) {
+  const { width, height, data } = png
+  const y0 = Math.max(0, Math.min(height - 1, y))
+  const y1 = Math.max(y0 + 1, Math.min(height, y0 + size))
+  const rows = y1 - y0
+  const band = new Float64Array(width)
+  for (let x = 0; x < width; x += 1) {
+    let sum = 0
+    for (let yy = y0; yy < y1; yy += 1) {
+      const o = (yy * width + x) * 4
+      sum += 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2]
+    }
+    band[x] = sum / rows
+  }
+  return band
+}
+
+function columnGradient(band) {
+  const g = new Float64Array(band.length - 1)
+  for (let x = 0; x + 1 < band.length; x += 1) g[x] = Math.abs(band[x + 1] - band[x])
+  return g
+}
+
+function meanRange(band, from, to) {
+  const a = Math.max(0, from)
+  const b = Math.min(band.length, to)
+  if (b <= a) return 0
+  let s = 0
+  for (let i = a; i < b; i += 1) s += band[i]
+  return s / (b - a)
+}
+
+export function solvePuzzle({ bgB64, y, size }) {
+  const bg = decodePng(dataUrlToBuffer(bgB64))
+  const band = luminanceBand(bg, y, size)
+  const grad = columnGradient(band)
+  const maxX = bg.width - size
+
+  let bestScore = -Infinity
+  let bestX = 0
+  for (let x = 1; x < maxX; x += 1) {
+    const left = meanRange(band, x - 12, x)
+    const right = meanRange(band, x, x + 12)
+    const drop = Math.max(0, left - right)
+    const score = grad[x - 1] + drop * 3
+    if (score > bestScore) {
+      bestScore = score
+      bestX = x
+    }
+  }
+  return { x: bestX, score: Math.round(bestScore), width: bg.width, height: bg.height }
+}
+
+// 拟人轨迹：ease-out + 抖动，末点精确落在 x
+export function humanTrail(target, points = 16, rand = Math.random) {
+  const out = []
+  let t = 0
+  for (let i = 0; i < points; i += 1) {
+    const p = (i + 1) / points
+    let v = target * (1 - (1 - p) ** 2) + (rand() * 2 - 1) * 1.2
+    v = Math.max(0, Math.min(target, v))
+    if (i === points - 1) v = target
+    t += 16 + rand() * 36
+    out.push([Math.round(t), Math.round(v * 10) / 10])
+  }
+  return out
+}
+
+export async function solveCaptcha({ request, referer, attempts = 4, rand = Math.random }) {
+  for (let i = 0; i < attempts; i += 1) {
+    const res = await request("GET", "/captcha/new", { headers: { Accept: "application/json" } })
+    if (res.status !== 200) throw new Error(`获取验证码失败：HTTP ${res.status}`)
+    const d = res.json
+    if (!d || typeof d !== "object") throw new Error("验证码响应不是 JSON")
+    if (d.turnstile) {
+      const err = new Error("站点已切到 Cloudflare Turnstile 人机校验（无拼图可解），请在浏览器里手动登录一次")
+      err.code = "turnstile_required"
+      throw err
+    }
+    const { x } = solvePuzzle({ bgB64: d.bg, y: Number(d.y) || 0, size: Number(d.size) || 64 })
+    const v = await request("POST", "/captcha/verify", {
+      json: { id: d.id, x, trail: humanTrail(x, 16, rand) },
+      headers: { Accept: "application/json", Origin: "https://freemodel.in", Referer: referer },
+    })
+    const body = v.json || {}
+    if (body.ok && body.token) return { token: String(body.token), x }
+    if (body.locked) {
+      const err = new Error(String(body.error || "验证码已锁定（错太多次，休息 5 分钟）"))
+      err.code = "captcha_locked"
+      throw err
+    }
+  }
+  throw new Error("拼图验证码连续失败，请稍后在浏览器里登录一次")
+}

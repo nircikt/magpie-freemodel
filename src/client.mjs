@@ -1,0 +1,185 @@
+// FreeModel 站点客户端：登录 / 注册 / TG 验证状态 / 用量 / 邀请 / API Key
+//
+// 全部契约来自 2026-12-07 实测（真实注册账号跑通）：
+//   GET  /login 或 /register        -> HTML，含 name="_token"（Laravel CSRF）
+//   GET  /captcha/new               -> 拼图（见 captcha.mjs）
+//   POST /login                     {_token,email,password,remember,captcha_token}
+//   POST /register                  {_token,name,phone,email,password,password_confirmation,captcha_token}
+//   GET  /dashboard/api-keys        -> HTML 内联 keys 数组（含 fm_ 明文）
+//   GET  /api/telegram/status       -> {success,verified,stage,tokens_allowance,tokens_used}
+//   GET  /dashboard/usage/data?range=7d|30d -> {series:[{t,label,requests,tokens,input,output,cached,reasoning,cost,errors}]}
+//   GET  /dashboard/usage/logs?range=7d&page=1 -> {rows,page,per,total,pages}
+//   GET  /dashboard/referral        -> HTML，含邀请链接 register?ref=FM-xxxx
+//   POST /dashboard/referral/claim  {code}
+//   POST /logout
+
+import { ORIGIN, CHAT_TIMEOUT_MS } from "./context.mjs"
+import { createHttp, formToken, pickApiKey, pickTelegramState, pickReferralLink } from "./http.mjs"
+import { solveCaptcha } from "./captcha.mjs"
+
+export class FreeModelError extends Error {
+  constructor(message, { status = 502, code = "upstream_error", extra } = {}) {
+    super(message)
+    this.name = "FreeModelError"
+    this.status = status
+    this.code = code
+    this.extra = extra
+  }
+}
+
+const DISPOSABLE_HINT = /disposable|temporary|tempmail|throwaway/i
+
+export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand = Math.random } = {}) {
+  const http = createHttp({ fetchImpl })
+  for (const [k, v] of Object.entries(cookies ?? {})) {
+    if (k && typeof v === "string") http.jar.absorb([`${k}=${v}`])
+  }
+  const request = (m, p, o) => http.request(m, p, o)
+
+  async function pageToken(path) {
+    const res = await request("GET", path)
+    if (res.status >= 400) throw new FreeModelError(`读取 ${path} 失败：HTTP ${res.status}`, { status: 502, code: "upstream_error" })
+    return { token: formToken(res.text), html: res.text, status: res.status }
+  }
+
+  async function login({ email, password, remember = true }) {
+    const { token } = await pageToken("/login")
+    if (!token) throw new FreeModelError("登录页没有 CSRF token（站点结构可能变了）", { status: 502, code: "site_changed" })
+    const cap = await solveCaptcha({ request, referer: `${ORIGIN}/login`, rand })
+    const res = await request("POST", "/login", {
+      form: { _token: token, email, password, remember: remember ? "1" : "0", captcha_token: cap.token },
+      headers: { Origin: ORIGIN, Referer: `${ORIGIN}/login` },
+    })
+    const err = /class="alert alert-error"[^>]*>([^<]+)</.exec(res.text || "")
+    if (res.status === 302 || /\/dashboard/.test(res.location || "")) {
+      return { ok: true, cookies: http.jar.all() }
+    }
+    throw new FreeModelError(err ? err[1].trim() : "登录失败（密码错误或需要人机校验）", {
+      status: 401,
+      code: "invalid_credentials",
+    })
+  }
+
+  async function register({ name, email, password, phone = "" }) {
+    const { token } = await pageToken("/register")
+    if (!token) throw new FreeModelError("注册页没有 CSRF token（站点结构可能变了）", { status: 502, code: "site_changed" })
+    const cap = await solveCaptcha({ request, referer: `${ORIGIN}/register`, rand })
+    const res = await request("POST", "/register", {
+      form: {
+        _token: token,
+        name: name || "FreeModel User",
+        phone,
+        email,
+        password,
+        password_confirmation: password,
+        captcha_token: cap.token,
+      },
+      headers: { Origin: ORIGIN, Referer: `${ORIGIN}/register` },
+    })
+    if (res.status === 302 || /\/dashboard/.test(res.location || "")) {
+      return { ok: true, cookies: http.jar.all() }
+    }
+    const err = /class="alert alert-error"[^>]*>([^<]+)</.exec(res.text || "")
+    const message = err ? err[1].trim() : "注册失败"
+    const code = DISPOSABLE_HINT.test(message)
+      ? "disposable_email"
+      : /already|exists|taken/i.test(message)
+        ? "email_taken"
+        : "register_failed"
+    throw new FreeModelError(message, { status: code === "email_taken" ? 409 : 400, code })
+  }
+
+  async function dashboardKey() {
+    const res = await request("GET", "/dashboard/api-keys")
+    if (res.status === 302 || /\/login/.test(res.location || "")) {
+      throw new FreeModelError("会话已失效，请重新登录 FreeModel", { status: 401, code: "session_expired" })
+    }
+    const key = pickApiKey(res.text)
+    if (!key) throw new FreeModelError("登录成功但没读到 API Key（账号可能需要先在仪表盘建一个）", { status: 502, code: "no_api_key" })
+    const tg = pickTelegramState(res.text)
+    return { key, html: res.text, telegram: tg }
+  }
+
+  async function telegramStatus() {
+    const res = await request("GET", "/api/telegram/status", { headers: { Accept: "application/json" } })
+    if (res.status === 200 && res.json) return res.json
+    throw new FreeModelError(`读取 Telegram 状态失败：HTTP ${res.status}`, { status: 502, code: "upstream_error" })
+  }
+
+  async function usage(range = "7d") {
+    const data = await request("GET", `/dashboard/usage/data?range=${encodeURIComponent(range)}`, {
+      headers: { Accept: "application/json" },
+    })
+    const logs = await request("GET", `/dashboard/usage/logs?range=${encodeURIComponent(range)}&page=1`, {
+      headers: { Accept: "application/json" },
+    })
+    if (data.status !== 200 || !data.json) {
+      throw new FreeModelError(`读取用量失败：HTTP ${data.status}`, { status: 502, code: "upstream_error" })
+    }
+    return { series: data.json, logs: logs.status === 200 ? logs.json : null }
+  }
+
+  async function referral() {
+    const res = await request("GET", "/dashboard/referral")
+    if (res.status !== 200) throw new FreeModelError(`读取邀请页失败：HTTP ${res.status}`, { status: 502 })
+    const link = pickReferralLink(res.text)
+    const token = formToken(res.text)
+    return { link, token, html: res.text }
+  }
+
+  async function claimReferral(code) {
+    const { token } = await referral()
+    const res = await request("POST", "/dashboard/referral/claim", {
+      form: { _token: token, code: String(code ?? "").trim() },
+      headers: { Origin: ORIGIN, Referer: `${ORIGIN}/dashboard/referral` },
+    })
+    const err = /class="alert alert-(error|success)"[^>]*>([^<]+)</.exec(res.text || "")
+    return {
+      ok: res.status < 400,
+      status: res.status,
+      message: err ? err[2].trim() : "",
+      location: res.location,
+    }
+  }
+
+  async function models() {
+    const res = await request("GET", "/v1/models", { headers: { Accept: "application/json" } })
+    if (res.status === 401) throw new FreeModelError("API Key 无效", { status: 401, code: "invalid_key" })
+    if (res.status !== 200 || !res.json?.data) throw new FreeModelError(`读取模型列表失败：HTTP ${res.status}`, { status: 502 })
+    return res.json.data
+  }
+
+  async function validateKey(key) {
+    const res = await request("GET", "/v1/models", {
+      headers: { Accept: "application/json", Authorization: `Bearer ${String(key).trim()}` },
+    })
+    if (res.status === 200 && res.json?.data) return { ok: true, models: res.json.data }
+    return { ok: false, status: res.status, body: res.text?.slice(0, 200) ?? "" }
+  }
+
+  async function chatOnce({ key, body, stream = false, signal }) {
+    return request("POST", "/v1/chat/completions", {
+      json: body,
+      signal,
+      timeout: CHAT_TIMEOUT_MS,
+      redirect: "manual",
+      headers: { Authorization: `Bearer ${key}`, Accept: stream ? "text/event-stream" : "application/json" },
+      raw: true,
+    })
+  }
+
+  return {
+    login,
+    register,
+    dashboardKey,
+    telegramStatus,
+    usage,
+    referral,
+    claimReferral,
+    models,
+    validateKey,
+    chatOnce,
+    cookies: () => http.jar.all(),
+    request,
+  }
+}

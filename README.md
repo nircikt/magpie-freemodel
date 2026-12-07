@@ -1,0 +1,139 @@
+# magpie-FreeModel
+
+把 **freemodel.in** 整个搬进 magpie：登录、反代、额度、活动、邀请返利、KEY 管理、批量注册，一个插件全包。
+
+> 站点：https://freemodel.in · API：`https://freemodel.in/v1`（OpenAI 兼容）
+> 插件 id：`freemodel` · provider 名：FreeModel
+
+---
+
+## 它能干什么
+
+| 能力 | 说明 |
+|---|---|
+| **三种登录** | ① 粘贴 `fm_` API Key（最快）② 邮箱 + 密码（**自动解滑片拼图**）③ 直接注册新号（同样自动解拼图，注册完自动拿到 Default API Key） |
+| **模型反代** | `/v1/chat/completions`（含 SSE 流）、`/v1/models` 原样透传；错误面翻译成可执行提示 |
+| **1M 免费额度** | 读 `/api/telegram/status`，显示 allowance / used / 剩余；未解锁时给 Telegram 验证深链 |
+| **活动（真活动）** | 一次 Telegram 验证解锁 `1,000,000 tokens/月`；邀请返利：对方注册并验证后**双方各得 1M**，好友数无上限 |
+| **用量明细** | `/dashboard/usage/data?range=7d\|30d` 按天曲线 + 日志条数 |
+| **Key 管理** | 列出仪表盘里的 Key（id/名称/权限/限速/用量，密钥打码） |
+| **批量注册** | `register` 工具：一次最多 20 个账号，自动解拼图 → 建号 → 拿 `fm_` Key → 落盘 `~/.config/magpie/freemodel-accounts.json` |
+| **签到 hook** | 站点没有每日领取端点，这里**不造假签到**：只回读「本月剩余额度 / 未解锁提醒 / 30 天刷新」 |
+
+---
+
+## 逆向出来的接口契约（2026-12-07 实测，真实注册账号跑通）
+
+```
+GET  /login | /register               HTML，含 name="_token"（Laravel CSRF）
+GET  /captcha/new                     {id,bg,piece,y,w,h,size}；服务端不给缺口 x
+POST /captcha/verify                  {id,x,trail:[[ms,px]…]} -> {ok:true,token}
+POST /register                        _token,name,phone,email,password,password_confirmation,captcha_token
+POST /login                           _token,email,password,remember,captcha_token
+GET  /dashboard/api-keys              HTML 内联 keys 数组（含 fm_ 明文，注册即自动生成 Default API Key）
+GET  /api/telegram/status             {success,verified,stage,tokens_allowance,tokens_used}
+GET  /dashboard/usage/data?range=7d   {series:[{t,label,requests,tokens,input,output,cached,reasoning,cost,errors}]}
+GET  /dashboard/usage/logs?range=&page=
+GET  /dashboard/referral              HTML，含 register?ref=FM-xxxxxx
+POST /dashboard/referral/claim        {code}
+POST /logout
+```
+
+**拼图求解**：`/captcha/new` 只给缺口 y 与块尺寸，x 要自己算。缺口比周围更暗，
+左边界竖直梯度最大：
+
+```
+score(x) = |grad(x)| + 3 * max(0, mean(left 12 cols) - mean(right 12 cols))
+```
+
+纯 JS 实现（`src/png.mjs` 手写 PNG 解码 + `src/captcha.mjs` 求解），**实测多次 100% 命中**，
+提交时带拟人轨迹 `trail`。
+
+**免费档硬约束**（官网 /docs/free-plan）：1,000,000 tokens / 30 天、30 RPM、400K TPM、
+并发 3、单请求 prompt ≤128K、**必须先做一次 Telegram 验证**。免费模型：
+`gpt-6.2-astra`（1.5× 计费）、`gpt-6-luna`、`claude-haiku-5.5`、`glm-5.3-flash`、
+`deepseek-v4.1-flash-1017`、`grok-4.7`。
+
+---
+
+## 安装
+
+```bash
+magpie plugin add github:nircikt/magpie-freemodel
+magpie provider on freemodel
+```
+
+或者本地目录：
+
+```bash
+magpie plugin add "D:\\path\\to\\magpie-freemodel"
+magpie provider on freemodel
+```
+
+## 登录
+
+magpie → Providers → FreeModel → 三选一：
+
+1. **粘贴 `fm_` API Key**：仪表盘 → API keys 复制，最快，不用密码。
+2. **邮箱 + 密码**：插件自动解拼图、建会话、读出 Default API Key。
+3. **注册新账号**：给邮箱 + 密码（+ 可选显示名），插件自动注册并登录。
+
+> 站点会拒一次性邮箱域（mailinator 之类直接报 `Temporary or disposable email domains are strictly not allowed`）。
+
+## 解锁 1M 免费额度（唯一的“活动”）
+
+```bash
+# 任何模型页里调工具：
+unlock
+```
+
+它会给你 `https://t.me/FreeModels_bbot?start=verify_fm_<uid>_<hash>`：
+在 Telegram 打开 → 点 Start → bot 回 Verified。验证归 bot 那一侧，插件替不了你，
+但验证完 `status` / `checkin` 立刻能看到 `allowance=1,000,000`。
+
+## 邀请返利
+
+```bash
+referral                 # 拿自己的邀请链接
+referral code=FM-XXXXXX  # 把本账号绑定到别人的邀请码（注册时没用链接的情况）
+```
+
+规则：好友用你的链接注册并**完成 Telegram 验证** → 你俩各 +1,000,000 tokens，好友数无上限。
+
+## 工具一览
+
+| 工具 | 作用 |
+|---|---|
+| `status` | 账号、Key（打码）、TG 状态、额度、可用模型、限速 |
+| `unlock` | 拿 TG 验证深链 / 已解锁则直接报额度 |
+| `usage` | 按天用量（`range=7d\|30d`）+ 日志条数 |
+| `referral` | 邀请链接 / 绑定邀请码 |
+| `keys` | 仪表盘 Key 列表（打码） |
+| `register` | 批量注册（≤20/次，Key 只写文件不落对话） |
+
+## 错误码翻译
+
+| 上游 | 插件返回 | 含义 |
+|---|---|---|
+| `401` | `session_expired` | Key 被吊销/轮换，重新登录 |
+| `403 telegram_verification_required` | `429 telegram_verification_required` | 去 `unlock` 拿深链验证 |
+| `403 upgrade_required` | `429 upgrade_required` | 该模型不在免费档 |
+| `429` | `429 rate_limited` | 30 RPM / 400K TPM / 3 并发 |
+| `402` | `429 rate_limited` | 额度不足 |
+
+## 自检
+
+```bash
+node scripts/live-check.mjs <session.json>   # 真实站点跑：拼图→登录→Key→status/unlock/usage/referral/keys
+node --test                                  # 纯函数单测
+```
+
+## 免责声明
+
+非官方插件，与 freemodel.in 无关联。免费额度、模型名单、限速以站点为准，随时可能变；
+批量注册受站点风控约束（同 IP 数量、邮箱域黑名单、拼图验证码）。密钥只存在本机
+`~/.config/magpie/`，请勿把带密钥的配置文件提交到仓库。
+
+## License
+
+MIT

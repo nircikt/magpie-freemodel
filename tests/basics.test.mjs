@@ -1,0 +1,123 @@
+// 纯函数与图像求解的离线单测（不碰网络）
+import test from "node:test"
+import assert from "node:assert/strict"
+import { deflateSync } from "node:zlib"
+
+import { decodePng } from "../src/png.mjs"
+import { solvePuzzle, humanTrail } from "../src/captcha.mjs"
+import { formToken, pickApiKey, pickReferralLink } from "../src/http.mjs"
+import { telegramLink, keyOf } from "../src/auth.mjs"
+import { modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
+
+// ---- 造一张带“缺口”的 PNG，验证解码 + 求解 ----
+function crc32(buf) {
+  let c = ~0
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i]
+    for (let k = 0; k < 8; k += 1) c = (c >>> 1) ^ (0xedb88320 & -(c & 1))
+  }
+  return ~c >>> 0
+}
+
+function chunk(type, data) {
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(data.length)
+  const body = Buffer.concat([Buffer.from(type, "ascii"), data])
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(body))
+  return Buffer.concat([len, body, crc])
+}
+
+function makePng(width, height, paint) {
+  const raw = Buffer.alloc((width * 3 + 1) * height)
+  for (let y = 0; y < height; y += 1) {
+    const off = y * (width * 3 + 1)
+    raw[off] = 0
+    for (let x = 0; x < width; x += 1) {
+      const [r, g, b] = paint(x, y)
+      raw[off + 1 + x * 3] = r
+      raw[off + 2 + x * 3] = g
+      raw[off + 3 + x * 3] = b
+    }
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ])
+}
+
+test("PNG 解码尺寸与像素", () => {
+  const png = makePng(4, 3, (x) => [x * 10, 20, 30])
+  const out = decodePng(png)
+  assert.equal(out.width, 4)
+  assert.equal(out.height, 3)
+  assert.deepEqual([...out.data.slice(0, 4)], [0, 20, 30, 255])
+  assert.deepEqual([...out.data.slice(12, 16)], [30, 20, 30, 255])
+})
+
+test("拼图求解：暗缺口左边界 = 真实 x", () => {
+  const GAP_X = 128
+  const SIZE = 64
+  const Y = 50
+  const png = makePng(320, 170, (x, y) => {
+    const inGap = x >= GAP_X && x < GAP_X + SIZE && y >= Y && y < Y + SIZE
+    return inGap ? [30, 30, 35] : [190, 170, 150]
+  })
+  const b64 = `data:image/png;base64,${png.toString("base64")}`
+  const { x } = solvePuzzle({ bgB64: b64, y: Y, size: SIZE })
+  assert.ok(Math.abs(x - GAP_X) <= 2, `期望 ≈${GAP_X}，实得 ${x}`)
+})
+
+test("拟人轨迹：递增且末点精确", () => {
+  const trail = humanTrail(120, 16)
+  assert.equal(trail.length, 16)
+  assert.equal(trail.at(-1)[1], 120)
+  for (let i = 1; i < trail.length; i += 1) assert.ok(trail[i][0] > trail[i - 1][0])
+})
+
+test("HTML 抽取：_token / fm_ key / 邀请链接", () => {
+  assert.equal(formToken('<input type="hidden" name="_token" value="abc123" autocomplete="off">'), "abc123")
+  const keysJson = 'keys: [{"id":380975,"name":"Default API Key","key":"fm_testkey0123456789abcdef"}], planRpm: 30'
+  assert.equal(pickApiKey(`<script>${keysJson}</script>`), "fm_testkey0123456789abcdef")
+  assert.deepEqual(pickReferralLink('data-copy="https://freemodel.in/register?ref=FM-AC4820"'), {
+    code: "FM-AC4820",
+    url: "https://freemodel.in/register?ref=FM-AC4820",
+  })
+})
+
+test("Telegram 深链：认转义斜杠", () => {
+  const html = 'x-data="tgVerify({&quot;web&quot;:&quot;https:\\/\\/t.me\\/FreeModels_bbot?start=verify_fm_1090364_e31f520b&quot;})"'
+  const link = telegramLink(html)
+  assert.equal(link.url, "https://t.me/FreeModels_bbot?start=verify_fm_1090364_e31f520b")
+  assert.equal(link.start, "verify_fm_1090364_e31f520b")
+})
+
+test("登录态归一：key 优先于 access 邮箱", () => {
+  assert.equal(keyOf({ access: "a@b.c", key: "fm_abcdefghijklmnop", metadata: {} }), "fm_abcdefghijklmnop")
+  assert.equal(keyOf({ access: "a@b.c", metadata: { apiKey: "fm_zzzzzzzzzzzzzzzz" } }), "fm_zzzzzzzzzzzzzzzz")
+  assert.equal(keyOf({ access: "a@b.c", metadata: {} }), "")
+})
+
+test("模型条目映射与前缀剥离", () => {
+  const entry = modelEntryFromApi({
+    id: "gpt-6-luna",
+    name: "GPT-6 Luna",
+    context_window: 1000000,
+    capabilities: ["reasoning", "tools", "streaming"],
+    input_modalities: ["text", "image"],
+  })
+  assert.equal(entry.id, "gpt-6-luna")
+  assert.equal(entry.tool_call, true)
+  assert.equal(entry.attachment, true)
+  assert.equal(entry.limit.context, 1000000)
+  assert.equal(stripModelPrefix("freemodel/gpt-6-luna"), "gpt-6-luna")
+  assert.equal(stripModelPrefix("gpt-6-luna"), "gpt-6-luna")
+})
+
