@@ -8,6 +8,7 @@ import { solvePuzzle, humanTrail } from "../src/captcha.mjs"
 import { formToken, pickApiKey, pickReferralLink } from "../src/http.mjs"
 import { telegramLink, keyOf, parseCookieString, pickEmail } from "../src/auth.mjs"
 import { modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
+import { buildUsage } from "../src/usage.mjs"
 
 // ---- 造一张带“缺口”的 PNG，验证解码 + 求解 ----
 function crc32(buf) {
@@ -135,4 +136,21 @@ test("浏览器授权：邮箱从 dashboard 两种渲染里抠", () => {
   assert.equal(pickEmail(header), "who@example.com")
   assert.equal(pickEmail("<div>no mail here</div>"), "")
 })
+
+// 回归：宿主里没有 window/document，usage 钩子曾在 Node 里抛 "window is not defined"
+test("usage 钩子在无浏览器环境下不抛错", () => {
+  assert.equal(typeof globalThis.window, "undefined")
+  const auth = {
+    access: "user@example.com",
+    key: "fm_testkey0123456789abcdef",
+    metadata: { email: "user@example.com", apiKey: "fm_testkey0123456789abcdef", tgVerified: true, tokensAllowance: 1000000, tokensUsed: 250 },
+  }
+  const usage = buildUsage({ auth })
+  assert.ok(Array.isArray(usage.windows))
+  assert.equal(usage.windows[0].limit, 1000000)
+  assert.equal(usage.windows[0].amount, 250)
+  const unverified = buildUsage({ auth: { ...auth, metadata: { email: "a@b.c" } } })
+  assert.equal(unverified.windows[0].name, "免费额度（未解锁）")
+})
+
 

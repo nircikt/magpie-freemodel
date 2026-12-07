@@ -64,7 +64,6 @@ export function buildUsage({ auth, tg, series } = {}) {
     plan: verified ? "free（已解锁 1M/月）" : "free（TG 未验证）",
     windows,
     ...(next ? { resetsAt: new Date(next).toISOString() } : {}),
-    ...(window.__FM_DEBUG ? { debug: { hasKey: Boolean(keyOf(auth)), hasCookies: Boolean(Object.keys(cookiesOf(auth)).length) } } : {}),
   }
 }
 

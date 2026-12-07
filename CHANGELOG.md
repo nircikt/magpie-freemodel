@@ -52,3 +52,13 @@
   暴露 6 个模型（`freemodel/claude-haiku-5.5` 等）；网关 `/v1/models` 可见。
 - 网关调用 `freemodel/gpt-6-luna` → 429 `telegram_verification_required`（预期：账号未做 TG 验证），
   说明反代 + 错误翻译链路通。
+
+## 0.2.1 — 2026-12-07（修：GUI「暂时无法获取额度」）
+
+- **Bug**：`src/usage.mjs` 里残留一行调试代码 `...window.__FM_DEBUG...`，magpie 宿主没有 `window`，
+  `auth.usage()` 直接抛 `window is not defined` → 账号卡片显示「暂时无法获取额度 — 悬停查看原因」。
+- **修复**：删掉该调试分支。
+- **回归测试**：新增「usage 钩子在无浏览器环境下不抛错」（断言 `globalThis.window` 未定义时
+  `buildUsage` 正常返回 windows），并全仓扫过一遍没有其它 `window.` / `document.` / `localStorage` 引用。
+- **实测**：`usage` → `999,412 / 1,000,000 剩余`、`resetsAt 2026-12-31`；
+  `checkin` → `done · 本月剩余 999,412 / 1,000,000 tokens（100%），每 30 天自动刷新`。
