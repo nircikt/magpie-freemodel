@@ -2,8 +2,11 @@
 //
 // 工具从 magpie 的登录记录里取当前账号（和插件自己请求用同一份凭据），
 // 与 magpie-yuankong 的 account/checkin/activity 工具同一套写法。
+//
+// 重要：`fm_` 密钥只能调 /v1；额度 / 用量 / 邀请 / Key 管理都要 Laravel 会话（cookies），
+// 所以用「密钥」方式登录的账号在这些工具里会拿到 needsSession 提示，而不是假装成功。
 
-import { readFileSync } from "node:fs"
+import { readFileSync, mkdirSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -14,6 +17,9 @@ import { cookiesOf, emailOf, keyOf, metaOf, registerAccount, telegramLink, uidOf
 export const CONFIG_HOME = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
 export const STORE_PATH = join(CONFIG_HOME, "magpie", "plugin-auth.json")
 export const ACCOUNTS_PATH = join(CONFIG_HOME, "magpie", "freemodel-accounts.json")
+
+const NO_SESSION_HINT =
+  "fm_ 密钥只能调模型；额度 / 用量 / 邀请 / Key 管理需要会话，请在 magpie 里用「邮箱 + 密码登录」再登录一次同一账号"
 
 export function readStore() {
   try {
@@ -26,7 +32,6 @@ export function readStore() {
 export function storedAuth(store = readStore()) {
   const keys = Object.keys(store).filter((k) => k === PROVIDER || k.startsWith(`${PROVIDER}#`))
   if (keys.length === 0) return null
-  // 取最近保存的一条（多账号时以 last used 为准，这里按 savedAt 兜底）
   let best = null
   for (const k of keys) {
     const v = store[k]
@@ -42,6 +47,10 @@ function maskKey(key) {
   return k ? `${k.slice(0, 10)}…${k.slice(-4)}` : ""
 }
 
+function hasSession(auth) {
+  return Object.keys(cookiesOf(auth)).length > 0
+}
+
 export async function statusInfo({ fetchImpl = globalThis.fetch, store = readStore() } = {}) {
   const auth = storedAuth(store)
   if (!auth) {
@@ -55,51 +64,70 @@ export async function statusInfo({ fetchImpl = globalThis.fetch, store = readSto
   }
   const key = keyOf(auth)
   const cookies = cookiesOf(auth)
+  const session = Object.keys(cookies).length > 0
   const client = sessionClient({ fetchImpl, cookies })
+
   let tg = null
-  let models = null
+  let needsSession = false
   try {
     tg = await client.telegramStatus()
   } catch (e) {
+    needsSession = String(e?.code ?? "") === "session_required" || !session
     tg = { error: String(e?.message ?? e) }
   }
+
+  let models = null
   try {
     models = key ? await client.models() : null
   } catch {
     models = null
   }
+
   const allow = Number(tg?.tokens_allowance ?? 0)
   const used = Number(tg?.tokens_used ?? 0)
-  return {
+  const out = {
     signedIn: true,
     site: ORIGIN,
     email: emailOf(auth) || undefined,
     uid: uidOf(auth) || undefined,
     apiKey: maskKey(key),
-    hasSession: Object.keys(cookies).length > 0,
+    hasSession: session,
     telegram: {
       verified: tg?.verified === true,
       stage: tg?.stage ?? null,
       bot: TELEGRAM_BOT,
       verifyUrl: metaOf(auth).tgVerifyUrl ?? null,
       note: tg?.verified ? "已解锁 1,000,000 tokens/月" : "未验证：1M 免费额度处于锁定状态",
+      ...(needsSession ? { needsSession: true, hint: NO_SESSION_HINT } : {}),
     },
     quota: allow > 0 ? { allowance: allow, used, remaining: Math.max(0, allow - used) } : null,
     models: models ? models.map((m) => m.id) : FREE_MODELS.map((m) => m.id),
     limits: FREE_LIMITS,
   }
+  return out
 }
 
 export async function unlockInfo({ fetchImpl = globalThis.fetch, store = readStore() } = {}) {
   const auth = storedAuth(store)
   if (!auth) return { ok: false, error: "未登录 FreeModel" }
   const client = sessionClient({ fetchImpl, cookies: cookiesOf(auth) })
+
   let tg = null
   try {
     tg = await client.telegramStatus()
   } catch (e) {
+    if (String(e?.code ?? "") === "session_required") {
+      return {
+        ok: false,
+        needsSession: true,
+        error: e.message,
+        hint: NO_SESSION_HINT,
+        fallback: "或自己打开 https://freemodel.in/dashboard → Unlock free tokens，用同一账号登录后拿深链",
+      }
+    }
     return { ok: false, error: String(e?.message ?? e) }
   }
+
   if (tg?.verified) {
     return {
       ok: true,
@@ -109,6 +137,7 @@ export async function unlockInfo({ fetchImpl = globalThis.fetch, store = readSto
       message: "Telegram 已验证，1,000,000 tokens/月已生效",
     }
   }
+
   // 深链优先用登录时存下的；没有就重新打开 dashboard 抓一次
   let link = metaOf(auth).tgVerifyUrl ? { url: metaOf(auth).tgVerifyUrl } : null
   if (!link) {
@@ -124,7 +153,7 @@ export async function unlockInfo({ fetchImpl = globalThis.fetch, store = readSto
     verified: false,
     stage: tg?.stage ?? "start",
     bot: TELEGRAM_BOT,
-    verifyUrl: link?.url ?? `https://t.me/FreeModels_bbot`,
+    verifyUrl: link?.url ?? "https://t.me/FreeModels_bbot",
     steps: link
       ? [`在 Telegram 打开 ${link.url}`, "点 Start（/start），等 bot 回复 Verified", "回到 magpie 再调一次 status，额度即为 1,000,000"]
       : ["打开 https://freemodel.in/dashboard 点 Unlock free tokens 拿深链", "在 Telegram 完成 /start verify", "回 magpie 调 status"],
@@ -135,11 +164,17 @@ export async function unlockInfo({ fetchImpl = globalThis.fetch, store = readSto
 export async function usageInfo({ range = "7d", fetchImpl = globalThis.fetch, store = readStore() } = {}) {
   const auth = storedAuth(store)
   if (!auth) return { ok: false, error: "未登录 FreeModel" }
+  if (!hasSession(auth)) return { ok: false, needsSession: true, error: NO_SESSION_HINT }
+
   const client = sessionClient({ fetchImpl, cookies: cookiesOf(auth) })
   const [tg, usage] = await Promise.all([
-    client.telegramStatus().catch((e) => ({ error: String(e?.message ?? e) })),
-    client.usage(range).catch((e) => ({ error: String(e?.message ?? e) })),
+    client.telegramStatus().catch((e) => ({ error: String(e?.message ?? e), code: e?.code })),
+    client.usage(range).catch((e) => ({ error: String(e?.message ?? e), code: e?.code })),
   ])
+  if (tg?.code === "session_required" || usage?.code === "session_required") {
+    return { ok: false, needsSession: true, error: NO_SESSION_HINT }
+  }
+
   const series = usage?.series?.series ?? []
   const totals = series.reduce(
     (acc, d) => ({
@@ -165,6 +200,8 @@ export async function usageInfo({ range = "7d", fetchImpl = globalThis.fetch, st
 export async function referralInfo({ code = "", fetchImpl = globalThis.fetch, store = readStore() } = {}) {
   const auth = storedAuth(store)
   if (!auth) return { ok: false, error: "未登录 FreeModel" }
+  if (!hasSession(auth)) return { ok: false, needsSession: true, error: NO_SESSION_HINT }
+
   const client = sessionClient({ fetchImpl, cookies: cookiesOf(auth) })
   const page = await client.referral()
   const out = {
@@ -184,6 +221,8 @@ export async function referralInfo({ code = "", fetchImpl = globalThis.fetch, st
 export async function keysInfo({ fetchImpl = globalThis.fetch, store = readStore() } = {}) {
   const auth = storedAuth(store)
   if (!auth) return { ok: false, error: "未登录 FreeModel" }
+  if (!hasSession(auth)) return { ok: false, needsSession: true, error: NO_SESSION_HINT }
+
   const client = sessionClient({ fetchImpl, cookies: cookiesOf(auth) })
   const res = await client.request("GET", "/dashboard/api-keys")
   const m = /keys:\s*(\[[\s\S]*?\])\s*,\s*planRpm/.exec(res.text || "")
@@ -213,7 +252,7 @@ export async function keysInfo({ fetchImpl = globalThis.fetch, store = readStore
 }
 
 // 批量注册入口：注册 -> 自动登录 -> 自动拿 fm_ -> 落盘（key 只写文件，不进对话）
-export async function registerMany({ accounts = [], emailSuffix = "", fetchImpl = globalThis.fetch, rand = Math.random } = {}) {
+export async function registerMany({ accounts = [], emailSuffix = "", fetchImpl = globalThis.fetch } = {}) {
   const results = []
   const saved = []
   for (const item of accounts.slice(0, 20)) {
@@ -229,7 +268,6 @@ export async function registerMany({ accounts = [], emailSuffix = "", fetchImpl 
         email,
         password,
         apiKey: auth.key,
-        uid: auth.metadata?.uid ?? "",
         tgVerifyUrl: auth.metadata?.tgVerifyUrl ?? "",
         createdAt: new Date().toISOString(),
         suffix: emailSuffix || undefined,
@@ -255,7 +293,6 @@ export async function registerMany({ accounts = [], emailSuffix = "", fetchImpl 
         prev = []
       }
       const all = Array.isArray(prev) ? prev.concat(saved) : saved
-      const { writeFileSync, mkdirSync } = await import("node:fs")
       mkdirSync(join(CONFIG_HOME, "magpie"), { recursive: true })
       writeFileSync(ACCOUNTS_PATH, JSON.stringify(all, null, 2), "utf8")
     } catch {

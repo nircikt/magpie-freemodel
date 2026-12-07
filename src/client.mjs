@@ -102,7 +102,16 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
 
   async function telegramStatus() {
     const res = await request("GET", "/api/telegram/status", { headers: { Accept: "application/json" } })
-    if (res.status === 200 && res.json) return res.json
+    if (res.status === 200 && res.json) {
+      // 只有 fm_ 密钥、没有会话时，站点回 {success:false,error:"User not found"}
+      if (res.json.success === false) {
+        throw new FreeModelError(
+          "这个接口要会话：fm_ 密钥只能调模型，额度/用量/邀请需要用邮箱+密码登录一次",
+          { status: 401, code: "session_required" },
+        )
+      }
+      return res.json
+    }
     throw new FreeModelError(`读取 Telegram 状态失败：HTTP ${res.status}`, { status: 502, code: "upstream_error" })
   }
 
