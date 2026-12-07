@@ -96,6 +96,7 @@ export async function statusInfo({ fetchImpl = globalThis.fetch, store = readSto
       verified: tg?.verified === true,
       stage: tg?.stage ?? null,
       bot: TELEGRAM_BOT,
+      ...(tg?.telegram_username ? { username: tg.telegram_username } : {}),
       verifyUrl: metaOf(auth).tgVerifyUrl ?? null,
       note: tg?.verified ? "已解锁 1,000,000 tokens/月" : "未验证：1M 免费额度处于锁定状态",
       ...(needsSession ? { needsSession: true, hint: NO_SESSION_HINT } : {}),

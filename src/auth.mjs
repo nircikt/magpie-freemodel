@@ -168,6 +168,113 @@ export function limitsSummary() {
 }
 
 // ---------------------------------------------------------------------------
+// 浏览器授权（Google OAuth）与会话导入
+//
+// 上游事实（2026-12-07 实测）：freemodel.in 唯一的第三方登录是 Google
+//   GET /auth/google/redirect -> accounts.google.com/...&redirect_uri=/auth/google/callback
+//   GET /auth/telegram          -> 302 /login?auth=telegram（登录页并不渲染 Telegram 按钮）
+//   GET /auth/telegram/redirect -> 404
+// 也就是说站点没有 "Telegram 登录"，Telegram 只做「验证解锁 1M」和通知。
+// 因此这里提供真实可行的授权路径：浏览器完成 Google 登录 -> 把会话 cookie 交给插件
+// -> 插件读出 Default API Key（并顺带拿到 Telegram 验证状态），跑通 Google 注册的账号。
+// ---------------------------------------------------------------------------
+
+export function parseCookieString(raw) {
+  const out = {}
+  const text = String(raw ?? "").trim()
+  if (!text) return out
+  // 允许整行粘贴：PHPSESSID=xxx; fm_remember=yyy; fm_td=zzz
+  for (const part of text.split(/;\s*/)) {
+    const eq = part.indexOf("=")
+    if (eq <= 0) continue
+    const name = part.slice(0, eq).trim()
+    const value = part.slice(eq + 1).trim()
+    if (!name) continue
+    out[name] = value
+  }
+  return out
+}
+
+export async function loginWithCookies({ cookies, fetchImpl = globalThis.fetch }) {
+  const jar = typeof cookies === "string" ? parseCookieString(cookies) : { ...(cookies ?? {}) }
+  if (!jar.PHPSESSID && !jar.fm_remember) {
+    throw new FreeModelError(
+      "没认出会话 Cookie：至少要带 PHPSESSID（浏览器 DevTools → Application → Cookies → freemodel.in）",
+      { status: 400, code: "invalid_request" },
+    )
+  }
+  const client = sessionClient({ fetchImpl, cookies: jar })
+  const res = await client.request("GET", "/dashboard/api-keys")
+  if (res.status === 302 || /\/login/.test(res.location || "")) {
+    throw new FreeModelError("这个会话已失效（Cookie 过期或已退出登录），请在浏览器里重新登录后复制一次", {
+      status: 401,
+      code: "session_expired",
+    })
+  }
+  const key = pickApiKeyFromHtml(res.text)
+  if (!key) {
+    throw new FreeModelError("会话有效但没读到 API Key：先在仪表盘 API keys 页建一个再导入", { status: 502, code: "no_api_key" })
+  }
+  const link = telegramLink(res.text)
+  let tg = null
+  try {
+    tg = await client.telegramStatus()
+  } catch {
+    tg = null
+  }
+  // 邮箱：api-keys 页侧栏就有 .d-user 区块；没有就再看 dashboard
+  let email = pickEmail(res.text)
+  if (!email) {
+    try {
+      const dash = await client.request("GET", "/dashboard")
+      email = pickEmail(dash.text)
+    } catch {
+      email = ""
+    }
+  }
+  return {
+    type: "success",
+    access: email || key,
+    key,
+    refresh: "",
+    expires: 0,
+    accountId: email || key,
+    metadata: {
+      ...(email ? { email } : {}),
+      apiKey: key,
+      cookies: client.cookies(),
+      authVia: "browser",
+      ...(link ? { tgVerifyUrl: link.url, tgStart: link.start, tgBot: link.bot } : {}),
+      tg: tg ?? undefined,
+      tgVerified: Boolean(tg?.verified),
+      tgUsername: tg?.telegram_username ?? "",
+      tokensAllowance: Number(tg?.tokens_allowance ?? 0),
+      tokensUsed: Number(tg?.tokens_used ?? 0),
+      plan: "free",
+      savedAt: new Date().toISOString(),
+      site: ORIGIN,
+    },
+  }
+}
+
+// 从 api-keys 页里抠 fm_ 明文（与 http.mjs 的 pickApiKey 同规则，这里避免循环依赖再写一份）
+function pickApiKeyFromHtml(html) {
+  const m = /"key"\s*:\s*"(fm_[A-Za-z0-9_\-]{16,})"/.exec(String(html ?? ""))
+  return m ? m[1] : ""
+}
+
+// 账号邮箱：dashboard / settings 两种渲染都认
+export function pickEmail(html) {
+  const src = String(html ?? "")
+  const a = /id="s-email"[^>]*value="([^"]+@[^"]+)"/.exec(src)
+  if (a) return a[1].trim()
+  const b = /class="em truncate"[^>]*>([^<]+@[^<]+)</.exec(src)
+  if (b) return b[1].trim()
+  const c = /name="email"\s+value="([^"]+@[^"]+)"/.exec(src)
+  return c ? c[1].trim() : ""
+}
+
+// ---------------------------------------------------------------------------
 // magpie 登录方式（三种入口，全部落成同一份 auth 记录）
 // ---------------------------------------------------------------------------
 export function freeModelAuth({ fetchImpl = globalThis.fetch } = {}) {
@@ -195,6 +302,43 @@ export function freeModelAuth({ fetchImpl = globalThis.fetch } = {}) {
           method: "auto",
           instructions: "正在向 freemodel.in 校验这个 Key…",
           callback: async () => loginWithKey({ key, fetchImpl }),
+        }
+      },
+    },
+
+    {
+      type: "oauth",
+      label: "浏览器授权（Google 登录 / 已登录会话导入）",
+      get prompts() {
+        return [
+          {
+            type: "text",
+            key: "secret",
+            message: "先打开 https://freemodel.in/auth/google/redirect 用 Google 登录（或已登录就跳过），再粘贴 fm_ 密钥 或 整行 Cookie",
+            placeholder: "fm_xxxx… 或 PHPSESSID=…; fm_remember=…",
+            validate: (value) => {
+              const v = String(value ?? "").trim()
+              if (/^fm_[A-Za-z0-9_\-]{12,}$/.test(v)) return undefined
+              if (/PHPSESSID=|fm_remember=|fm_td=/.test(v)) return undefined
+              return "粘贴 fm_ 密钥，或浏览器里的整行 Cookie（含 PHPSESSID）"
+            },
+          },
+        ]
+      },
+      async authorize(inputs) {
+        const raw = String(inputs?.secret ?? "").trim()
+        if (!raw) throw new Error("没有拿到密钥或 Cookie")
+        const isKey = /^fm_/i.test(raw)
+        return {
+          url: "",
+          opened: true,
+          method: "auto",
+          instructions: isKey
+            ? "按 fm_ 密钥校验…"
+            : "正在用这个会话读 /dashboard/api-keys（会自动取出 Default API Key 与 Telegram 验证状态）…",
+          callback: async () => (isKey
+            ? loginWithKey({ key: raw, fetchImpl })
+            : loginWithCookies({ cookies: raw, fetchImpl })),
         }
       },
     },

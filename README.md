@@ -72,12 +72,19 @@ magpie provider on freemodel
 
 ## 登录
 
-magpie → Providers → FreeModel → 三选一：
+magpie → Providers → FreeModel → 四选一：
 
 1. **粘贴 `fm_` API Key**：仪表盘 → API keys 复制，最快，不用密码。
-2. **邮箱 + 密码**：插件自动解拼图、建会话、读出 Default API Key。
-3. **注册新账号**：给邮箱 + 密码（+ 可选显示名），插件自动注册并登录。
+2. **浏览器授权（Google 登录 / 已登录会话导入）**：在浏览器走 `https://freemodel.in/auth/google/redirect`，
+   登完把 `PHPSESSID=…; fm_remember=…; fm_td=…` 整行贴进来，插件自动取出 Default API Key + Telegram 状态。
+   适合 Google 注册的号，也适合任何已在浏览器登录的号。
+3. **邮箱 + 密码**：插件自动解拼图、建会话、读出 Default API Key。
+4. **注册新账号**：给邮箱 + 密码（+ 可选显示名），插件自动注册并登录。
 
+> **站点没有 Telegram 登录**（实测：`/auth/telegram` → 302 `/login?auth=telegram`，登录页只渲染
+> `/auth/google/redirect`；`/auth/telegram/redirect` 是 404）。Telegram 在该站只做「验证解锁 1M」和通知，
+> 所以「用 Telegram 登录」这条路在上游就不存在；要接入 Google 注册的号，用第 2 种方式。
+>
 > 站点会拒一次性邮箱域（mailinator 之类直接报 `Temporary or disposable email domains are strictly not allowed`）。
 
 ## 解锁 1M 免费额度（唯一的“活动”）

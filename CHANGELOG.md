@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 — 2026-12-07（新增浏览器授权登录）
+
+- 新增登录方式 **「浏览器授权（Google 登录 / 已登录会话导入）」**：粘贴 `fm_` 密钥**或**整行 Cookie
+  （`PHPSESSID=…; fm_remember=…; fm_td=…`）→ 插件读 `/dashboard/api-keys` 自动取出 Default API Key、
+  账号邮箱、Telegram 验证状态与额度；会话同时留存，额度/用量/邀请工具立即可用。
+- 逆向结论（实测）：**该站没有 Telegram 登录**。`/auth/telegram` → 302 `/login?auth=telegram`（登录页不渲染该入口）、
+  `/auth/telegram/redirect` → 404；唯一第三方登录是 `/auth/google/redirect`（Google OIDC，state=`fm.<hex>`）。
+  Telegram 只承担「验证解锁 1M」与通知，`/dashboard/settings` 里显示 `Telegram verified` + 用户名。
+- `status` / `unlock` 增加 `telegram.username`（来自 `/api/telegram/status` 的 `telegram_username`）。
+- `loginWithCookies` 支持邮箱抽取（`#s-email` 与 `.em.truncate` 两种渲染），Cookie 行解析容错。
+- 单测 9 条（新增 Cookie 行解析、邮箱抽取）。
+
 ## 0.1.2 — 2026-12-07（TG 验证后全链打通，真对话实测通过）
 
 - Telegram 验证后 `/api/telegram/status` 返回 `verified:true, tokens_allowance:1000000`；

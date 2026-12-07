@@ -6,7 +6,7 @@ import { deflateSync } from "node:zlib"
 import { decodePng } from "../src/png.mjs"
 import { solvePuzzle, humanTrail } from "../src/captcha.mjs"
 import { formToken, pickApiKey, pickReferralLink } from "../src/http.mjs"
-import { telegramLink, keyOf } from "../src/auth.mjs"
+import { telegramLink, keyOf, parseCookieString, pickEmail } from "../src/auth.mjs"
 import { modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
 
 // ---- 造一张带“缺口”的 PNG，验证解码 + 求解 ----
@@ -119,5 +119,20 @@ test("模型条目映射与前缀剥离", () => {
   assert.equal(entry.limit.context, 1000000)
   assert.equal(stripModelPrefix("freemodel/gpt-6-luna"), "gpt-6-luna")
   assert.equal(stripModelPrefix("gpt-6-luna"), "gpt-6-luna")
+})
+
+test("浏览器授权：Cookie 行解析", () => {
+  const jar = parseCookieString("PHPSESSID=abc123; fm_remember=def; fm_td=ghi; ")
+  assert.deepEqual(jar, { PHPSESSID: "abc123", fm_remember: "def", fm_td: "ghi" })
+  assert.deepEqual(parseCookieString(""), {})
+  assert.deepEqual(parseCookieString("garbage-no-equals"), {})
+})
+
+test("浏览器授权：邮箱从 dashboard 两种渲染里抠", () => {
+  const settings = '<input id="s-email" class="input" type="email" name="email" value="user@example.com" required>'
+  assert.equal(pickEmail(settings), "user@example.com")
+  const header = '<span class="em truncate" style="display:block">who@example.com</span>'
+  assert.equal(pickEmail(header), "who@example.com")
+  assert.equal(pickEmail("<div>no mail here</div>"), "")
 })
 
