@@ -91,6 +91,9 @@ unlock
 在 Telegram 打开 → 点 Start → bot 回 Verified。验证归 bot 那一侧，插件替不了你，
 但验证完 `status` / `checkin` 立刻能看到 `allowance=1,000,000`。
 
+**实测状态（2026-12-07）**：验证后 `verified:true / allowance:1,000,000`，
+`freemodel/gpt-6-luna` 与非流式/流式均返回 200，`freemodel/gpt-6.2-astra` 同样可用。
+
 ## 邀请返利
 
 ```bash

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.2 — 2026-12-07（TG 验证后全链打通，真对话实测通过）
+
+- Telegram 验证后 `/api/telegram/status` 返回 `verified:true, tokens_allowance:1000000`；
+  `status` / `unlock` 正确显示满额。
+- 网关真对话（`freemodel/gpt-6-luna`）→ **HTTP 200**，`content:"FM_OK"`，`usage.total_tokens:17`。
+- 流式（`stream:true`）→ 200 + 10 个 SSE chunk，逐字返回。
+- 第二个模型（`freemodel/gpt-6.2-astra`）→ 200，`ASTRA_OK`，3476 tokens（推理 token 计入，1.5× 倍率符合官网口径）。
+- `usage` 工具核对：`used:56 / 1,000,000`，`requests:22`，`tokens:56`，日志 22 条——与三次调用完全对账。
+
 ## 0.1.0 — 2026-12-07
 
 首个可发布版本。全部契约对 freemodel.in 实测（真实注册账号跑通，非文档抄录）。
