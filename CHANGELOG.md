@@ -75,3 +75,18 @@
   - 上游 5xx 与连接失败也各自动重试 1 次；
   - 真 SSE 仍原样透传，不读流。
 - **回归测试**：新增「relay 识别 200 空答案并重试后报 429」与「relay 正常 200 透传内容」，12/12 通过。
+
+## 0.2.3 — 2026-12-07（真凶：max_tokens 太小，不是线路坏）
+
+- **真凶**（三组对照，直连上游）：
+  | max_tokens | 结果 |
+  |---|---|
+  | 12 | 200 + `empty_answer`（推理烧光预算，正文空） |
+  | 256 | 200，`completion_tokens:186`，正常回答 |
+  | 1024 | 200，`completion_tokens:243`，正常回答 |
+  `glm-5.3-flash` 是推理型模型，`max_tokens` 给得小时预算全给 reasoning，正文为空，上游就回
+  `{"code":"empty_answer"}`。客户端（含 magpie 的「测试模型」）给了小 `max_tokens`，于是显示
+  「200 · The model returned no answer」。
+- **修复**：relay 遇 `empty_answer`/`overloaded_error`/“no answer” 时，若本次 `max_tokens < 256`，
+  自动抬到 256 重试一次；仍空才返回 429 `empty_answer`，消息里直接点明「推理型模型把 max_tokens 全用在思考上」。
+- **回归测试**：13 条（新增「抬高 max_tokens 重试并成功」与「连续空答案返回可读 429」）。

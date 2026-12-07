@@ -97,14 +97,18 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
     if (rawModel !== model) {
       body.model = model
     }
-    const outBody = rawModel === model ? text : JSON.stringify(body)
     const stream = body?.stream === true
+
+    // 可变的请求体：empty_answer 重试时会把 max_tokens 抬到 256
+    let currentBody = body
+    let outBody = rawModel === model ? text : JSON.stringify(body)
+    const MIN_TOKENS_FOR_REASONING = 256
 
     const headers = {
       authorization: `Bearer ${key}`,
       "content-type": "application/json",
       accept: stream ? "text/event-stream" : "application/json",
-      "user-agent": "magpie-freemodel/0.1",
+      "user-agent": "magpie-freemodel/0.2",
     }
 
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
@@ -156,13 +160,22 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         || /no answer|no response|no content|returned no answer/i.test(message)
       if (emptyAnswer) {
         if (attempt < 2) {
-          await sleep(2500)
+          // 实测（2026-12-07）：glm-5.3-flash 是推理型，max_tokens≤12 时预算全给 reasoning，
+          // 正文为空 → 上游报 empty_answer。此时把 max_tokens 抬到 256 再试，通常立刻正常。
+          const asked = Number(currentBody?.max_tokens ?? currentBody?.max_completion_tokens ?? 0)
+          if (!Number.isFinite(asked) || asked < MIN_TOKENS_FOR_REASONING) {
+            currentBody.max_tokens = MIN_TOKENS_FOR_REASONING
+            delete currentBody.max_completion_tokens
+            outBody = JSON.stringify(currentBody)
+          }
+          await sleep(1200)
           return send(attempt + 1)
         }
         return errorResponse(
           429,
           "empty_answer",
-          `模型 ${model} 的上游线路当前无响应（FreeModel 过载：${message || "empty_answer"}），10 秒后会自动重试`,
+          `模型 ${model} 返回了空回答（上游 empty_answer）：推理型模型把 max_tokens 全用在思考上了，`
+            + `插件已自动把 max_tokens 抬到 ${MIN_TOKENS_FOR_REASONING} 重试仍为空，请稍后重试或换模型`,
           { retry_after: 10 },
         )
       }

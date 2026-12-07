@@ -154,9 +154,32 @@ test("usage 钩子在无浏览器环境下不抛错", () => {
   assert.equal(unverified.windows[0].name, "免费额度（未解锁）")
 })
 
-// 回归：上游 200 + {"error":{code:"empty_answer"}}（GLM 线路过载）不能再当成功透传
-test("relay 识别 200 空答案并重试后报 429", async () => {
+// 回归：上游 200 + {"error":{code:"empty_answer"}}（推理型模型 max_tokens 太小）→ 抬 max_tokens 重试
+test("relay 遇 empty_answer 自动抬高 max_tokens 重试并成功", async () => {
   const empty = JSON.stringify({ error: { message: "The model returned no answer this time. Please retry.", type: "overloaded_error", code: "empty_answer" } })
+  const ok = JSON.stringify({ id: "x", choices: [{ message: { content: "汉字" } }], usage: { completion_tokens: 5 } })
+  const seen = []
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async (_url, init) => {
+      const sent = JSON.parse(init.body)
+      seen.push(sent.max_tokens)
+      return new Response(seen.length === 1 ? empty : ok, { status: 200, headers: { "content-type": "application/json" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3-flash", messages: [{ role: "user", content: "hi" }], max_tokens: 12 }),
+  })
+  assert.equal(res.status, 200)
+  assert.deepEqual(seen, [12, 256], "第二次应把 max_tokens 抬到 256")
+  assert.equal((await res.json()).choices[0].message.content, "汉字")
+})
+
+// 回归：一直 empty_answer → 429 且提示 max_tokens/推理
+test("relay 连续 empty_answer 返回 429 与可读原因", async () => {
+  const empty = JSON.stringify({ error: { message: "no answer", code: "empty_answer" } })
   let calls = 0
   const relay = createRelay({
     getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
@@ -168,13 +191,13 @@ test("relay 识别 200 空答案并重试后报 429", async () => {
   })
   const res = await relay("https://freemodel.in/v1/chat/completions", {
     method: "POST",
-    body: JSON.stringify({ model: "glm-5.3-flash", messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "glm-5.3-flash", messages: [], max_tokens: 8 }),
   })
-  assert.equal(calls, 2, "应重试一次")
+  assert.equal(calls, 2)
   assert.equal(res.status, 429)
   const body = await res.json()
   assert.equal(body.error.code, "empty_answer")
-  assert.match(body.error.message, /模型 glm-5\.3-flash 的上游线路当前无响应/)
+  assert.match(body.error.message, /推理型模型把 max_tokens 全用在思考上/)
 })
 
 // 回归：正常 200 响应原样透传
