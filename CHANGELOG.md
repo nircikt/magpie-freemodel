@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.5 — 2026-12-11（第四轮自检：装配层与并发原语，再查 3 个）
+
+前三轮把 src/* 逐个读完；这轮审 index.mjs 装配层、闸门 FIFO、目录缓存，又查出 3 个。单测 42 → 45。
+
+- **S（高危）宿主 abort 被静默丢弃，工具能跑过 55s 硬限**：
+  `fetchFor` 写的是 `signal: init.signal ?? signal`，而 `createHttp` **总会**传自己的 `ctrl.signal`，
+  于是宿主 signal 永远被挤掉；工具层又从不把 signal 传给 `client.request`，
+  所以宿主的 55s 中断根本到不了底层 fetch。代码注释声称"透传"，实际没透。
+  实测：`宿主 abort 后底层 fetch 是否收到中断：否`。
+  修复：`AbortSignal.any([own, signal])` 合并两者（老运行时兜底自建 controller），任一触发都中断。
+  修复后实测：`是`。
+- **V'（中）目录失败短 TTL 在最需要时失效**：命中判断 `cache.models && ...` 被空缓存短路，
+  上游挂掉时**每个请求都重拉一次** `/v1/models`（loader 每请求预热）。
+  实测：连续 5 次 read → **5 次**上游调用（应 1 次）。修复后：**1 次**。
+  顺带修 inflight 清理的多账号竞态：`.finally` 原来无条件清空，会抹掉**另一个 key** 正在进行的拉取；
+  现在只清自己那次（`if (inflight === p)`）。
+- **T（加固）闸门 release 无幂等保护**：`release` 是共享闭包，重复调用会让 `inflight` 变负数，
+  闸门从此**永久超发**，打穿免费档 3 并发硬限。
+  已核实当前 `send()` 没有重复释放路径（`release?.()` 在错误分支之前就调用，降级链不叠槽），
+  所以这是防御性加固而非已复现故障：改为每次 acquire 返回独立的一次性 release。
+
+本轮另核实无误（未改）：`catalog.load` 内部全捕获，`provider.models` 的静态��底可达；
+`switchTo` 前已释放名额，降级链不会一个请求占满 3 槽；`auth.maxConcurrency=3` 与契约一致；
+六个工具的 args schema 均 `additionalProperties:false`，register 的 `maxItems:3` 与 55s 预算匹配。
 ## 0.4.4 — 2026-12-11（第三轮自检：审完最后三个未逐行读过的文件，再查 5 个）
 
 前两轮覆盖 relay/auth/usage/http/client；这轮补上 png/captcha/tools，又查出 5 个。单测 37 → 42。
@@ -307,6 +331,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

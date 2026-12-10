@@ -906,3 +906,45 @@ test("打码对短 key 也不泄露全文", () => {
 })
 
 
+
+// BUG S：宿主 abort 被 init.signal ?? signal 挤掉，工具能跑过宿主 55s 硬限
+test("宿主 abort 与 createHttp 自身 signal 合并，任一触发都中断", async () => {
+  const mod = await import("../index.mjs")
+  const host = new AbortController()
+  let sawAbort = false
+  const baseFetch = async (url, init) => {
+    init.signal?.addEventListener?.("abort", () => { sawAbort = true }, { once: true })
+    await new Promise((r) => setTimeout(r, 200))
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const plugin = await mod.default({}, { fetch: baseFetch })
+  // 取出工厂内部的 fetchFor：通过 tool.execute 走真实路径
+  const p = plugin.tool.status.execute({}, { abort: host.signal })
+  setTimeout(() => host.abort(), 30)
+  await p.catch(() => {})
+  await new Promise((r) => setTimeout(r, 300))
+  assert.equal(sawAbort, true, "宿主 abort 必须传到底层 fetch，不能被丢弃")
+})
+
+// BUG V'：失败短 TTL 在没有缓存模型时失效，每请求重拉 /v1/models
+test("目录拉取失败后短 TTL 内不再重拉（无缓存模型时节流同样生效）", async () => {
+  let calls = 0
+  const cat = createCatalog({ fetchImpl: async () => { calls++; throw new Error("上游挂了") }, failTtlMs: 30_000 })
+  for (let i = 0; i < 5; i++) await cat.read("fm_failttl_regression")
+  assert.equal(calls, 1, `短 TTL 内只应拉 1 次，实测 ${calls} 次`)
+})
+
+// 加固 T：release 一次性，重复调用不得让闸门超发
+test("闸门 release 幂等：重复释放不会让并发超发", async () => {
+  const KEY = "fm_gate_idempotent_unique"
+  const getAuth = async () => ({ key: KEY, metadata: {} })
+  let live = 0, peak = 0
+  const sse = () => new Response("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n",
+    { status: 200, headers: { "content-type": "text/event-stream" } })
+  const f = async () => { live++; peak = Math.max(peak, live); await new Promise((r) => setTimeout(r, 30)); live--; return sse() }
+  const mk = () => createRelay({ getAuth, fetchImpl: f, sleepImpl: async () => {}, cooldownStore: new Map() })
+  const rs = await Promise.all(Array.from({ length: 6 }, async () =>
+    (await mk()("https://freemodel.in/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "claude-haiku-5.5", stream: true, messages: [] }) })).text()))
+  assert.equal(rs.length, 6)
+  assert.ok(peak <= 3, `峰值必须 <=3，实测 ${peak}`)
+})

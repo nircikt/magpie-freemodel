@@ -38,9 +38,32 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
   }
 
   // 工具执行时把宿主的 abort（55s 硬限）透传到底层 fetch
-  const fetchFor = (signal) => (typeof signal?.addEventListener === "function" || signal?.aborted !== undefined
-    ? (url, init = {}) => fetchImpl(url, { ...init, signal: init.signal ?? signal })
-    : fetchImpl)
+  // 工具执行时把宿主的 abort（55s 硬限）透传到底层 fetch。
+  // 坑（0.4.4 实测）：不能写 `init.signal ?? signal`——createHttp 总会传自己的
+  // ctrl.signal，于是宿主 signal 永远被挤掉，abort 被静默丢弃（实测底层收不到中断）。
+  // 正解：两个 signal 合并，任一触发都中断。
+  const fetchFor = (signal) => {
+    if (!signal || typeof signal.addEventListener !== "function") return fetchImpl
+    return (url, init = {}) => {
+      const own = init.signal
+      let merged = signal
+      if (own && typeof own.addEventListener === "function") {
+        if (typeof AbortSignal.any === "function") {
+          merged = AbortSignal.any([own, signal])
+        } else {
+          const ctrl = new AbortController()
+          const trip = () => ctrl.abort()
+          if (own.aborted || signal.aborted) ctrl.abort()
+          else {
+            own.addEventListener("abort", trip, { once: true })
+            signal.addEventListener("abort", trip, { once: true })
+          }
+          merged = ctrl.signal
+        }
+      }
+      return fetchImpl(url, { ...init, signal: merged })
+    }
+  }
 
   return {
     config: async (cfg) => {

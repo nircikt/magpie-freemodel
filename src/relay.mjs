@@ -371,15 +371,23 @@ const QUEUE_MAX_WAIT_MS = 45_000 // 宿主工具 55s 硬限，排太久不如直
 function makeGate(maxInflight) {
   let inflight = 0
   const waiters = []
-  const release = () => {
-    inflight -= 1
-    const next = waiters.shift()
-    if (next) next()
+  // 每次 acquire 返回**独立的一次性** release：共享闭包若被重复调用，
+  // inflight 会变负数，闸门从此永久超发（免费档 3 并发硬限会被打穿）。
+  // 当前 send() 没有重复释放路径，这是防御性加固，避免以后改出回归。
+  const makeRelease = () => {
+    let used = false
+    return () => {
+      if (used) return
+      used = true
+      inflight -= 1
+      const next = waiters.shift()
+      if (next) next()
+    }
   }
   async function acquire(signal) {
     if (inflight < maxInflight) {
       inflight += 1
-      return release
+      return makeRelease()
     }
     const queuedAt = Date.now()
     await new Promise((resolve, reject) => {
@@ -408,7 +416,7 @@ function makeGate(maxInflight) {
       signal?.addEventListener?.("abort", onAbort, { once: true })
       waiters.push(waiter)
     })
-    return release
+    return makeRelease()
   }
   return acquire
 }
@@ -859,14 +867,22 @@ export function createCatalog({ fetchImpl = globalThis.fetch, ttlMs = 10 * 60_00
     if (!key) return null
     const ttl = cache.failed ? failTtlMs : ttlMs
     if (cache.models && cache.key === key && now() - cache.at < ttl) return cache.models
+    // 失败短 TTL 必须在「没有缓存模型」时也生效：否则命中判断被 cache.models 短路，
+    // 上游挂掉时每个请求都重拉一次 /v1/models（loader 每请求预热 → 实测 5 次 read = 5 次上游调用）。
+    if (cache.failed && cache.key === key && now() - cache.at < failTtlMs) return cache.models
     // 并发请求共享同一次拉取，避免 loader 里的预热把 /v1/models 打爆
     if (inflight && inflightKey === key) return inflight
-    inflightKey = key
-    inflight = load(key).finally(() => {
-      inflight = null
-      inflightKey = ""
+    const myKey = key
+    inflightKey = myKey
+    const p = load(myKey).finally(() => {
+      // 只清自己那次：多账号交替时别把别人的 inflight 抹掉
+      if (inflight === p) {
+        inflight = null
+        inflightKey = ""
+      }
     })
-    return inflight
+    inflight = p
+    return p
   }
 
   return { read, current: () => cache.models }
