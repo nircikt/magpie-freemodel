@@ -469,8 +469,32 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       // 真 SSE 且 2xx：原样透传（零拷贝），只加空闲看门狗；名额随 body 结束释放
       if (isSse && res.ok) return withRelease(withIdleWatchdog(res, STREAM_IDLE_MS, model), release)
 
-      const textBody = await res.text().catch(() => "")
+      // 错误体读取限时：实测上游过载时先回 503 响应头，再挂 ~59 秒才吐错误体。
+      // 成功 SSE 已在上面短路返回，这里只剩非 2xx / 200+JSON，8 秒足够，超时按过载熔断。
+      const ERROR_BODY_MS = 8_000
+      let bodyTimer = null
+      const bodyGuard = new Promise((resolve) => {
+        bodyTimer = setTimeout(() => resolve({ __timeout: true }), ERROR_BODY_MS)
+        bodyTimer?.unref?.()
+      })
+      const bodyResult = await Promise.race([
+        res.text().then((t) => ({ text: t })).catch(() => ({ text: "" })),
+        bodyGuard,
+      ])
+      clearTimeout(bodyTimer)
       release?.()
+      if (bodyResult.__timeout) {
+        cooldown.set(model, Date.now() + COOLDOWN_MS)
+        note(`模型 ${model} 错误体读取超 ${ERROR_BODY_MS / 1000}s（${res.status}），按过载熔断`)
+        return errorResponse(
+          503,
+          CODES.upstreamBusy,
+          `模型 ${model} 上游响应后卡住不返回错误详情（站点侧 ${res.status} 过载），插件已熔断 ${COOLDOWN_MS / 1000} 秒；`
+            + `不是账号或插件问题，换 claude-haiku-5.5 / glm-5.3-flash 通常立刻可用`,
+          { retry_after: COOLDOWN_MS / 1000 },
+        )
+      }
+      const textBody = bodyResult.text ?? ""
       let parsed = null
       try {
         parsed = textBody ? JSON.parse(textBody) : null

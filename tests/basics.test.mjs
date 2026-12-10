@@ -529,3 +529,32 @@ test("relay 对 TTFB 超时熔断模型并快速失败", async () => {
   assert.ok(calls === 1, `TTFB 场景只打上游 1 次，实际 ${calls}`)
   assert.ok([499, 504].includes(res.status))
 })
+
+// 回归：上游回了响应头但错误体卡住 —— 8s 内熔断，不重试
+test("relay 对错误体读取超时熔断模型", async () => {
+  let calls = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    fetchImpl: async () => {
+      calls += 1
+      return new Response(
+        new ReadableStream({
+          start(c) { /* 永不吐数据、永不关闭：模拟错误体挂起 */ },
+        }),
+        { status: 503, headers: { "content-type": "application/json" } },
+      )
+    },
+  })
+  // 用 8s 真实超时；为避免测试太慢，验证结果正确性即可
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "grok-4.7", messages: [] }),
+  })
+  assert.equal(calls, 1, "错误体超时不重试")
+  assert.equal(res.status, 503)
+  const b = await res.json()
+  assert.equal(b.error.code, "upstream_busy")
+  assert.match(b.error.message, /熔断/)
+})
