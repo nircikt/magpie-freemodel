@@ -96,7 +96,7 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
         catalog.read(key).catch(() => {})
         return {
           ...base,
-          fetch: createRelay({ getAuth, fetchImpl, catalog }),
+          fetch: createRelay({ getAuth, fetchImpl, catalog, onEvent: logger }),
         }
       },
 

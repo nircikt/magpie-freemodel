@@ -19,6 +19,7 @@ export const CODES = Object.freeze({
   upstreamUnavailable: "upstream_unavailable",
   upstreamError: "upstream_error",
   upstreamStalled: "upstream_stalled",
+  upstreamUnstable: "upstream_unstable",
   rateLimited: "rate_limited",
   invalidRequest: "invalid_request",
   notImplemented: "not_implemented",
@@ -142,7 +143,14 @@ function withIdleWatchdog(res, idleMs, model) {
   return new Response(stream, { status: res.status, headers: res.headers })
 }
 
-export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
+export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null } = {}) {
+  const note = (message, level = "warn") => {
+    try {
+      onEvent?.(message, level)
+    } catch {
+      // 日志通道异常不影响转发
+    }
+  }
   return async function relayFetch(input, init = {}) {
     let auth = null
     try {
@@ -278,6 +286,28 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
           `模型 ${model} 返回了空回答（上游 empty_answer）：推理型模型把 max_tokens 全用在思考上了，`
             + `插件已自动把 max_tokens 抬到 ${MIN_TOKENS_FOR_REASONING} 重试仍为空，请稍后重试或换模型`,
           { retry_after: 10 },
+        )
+      }
+
+      // 上游偶发断流：实测 glm-5.3-flash 约 1/6 概率在**首字节前**就回
+      // 502 {"error":{"message":"The model stream was interrupted. Please retry."}}
+      // 此时上游零输出、未计费，重试一次完全安全（实测重试后基本立刻成功）。
+      const upstreamSaysRetry = !isSse
+        && res.status >= 500
+        && /stream (was )?interrupted|please retry|try again|overloaded|temporarily unavailable/i.test(message)
+      if (upstreamSaysRetry && attempt < 2) {
+        note(`FreeModel 上游 ${res.status}（${code || "5xx"}）零输出断流，重试 1 次：${message}`)
+        await sleep(1200)
+        return send(attempt + 1)
+      }
+
+      if (res.status >= 500) {
+        note(`FreeModel 上游 ${res.status}：${message}`)
+        return errorResponse(
+          503,
+          CODES.upstreamUnstable,
+          `FreeModel 上游 ${res.status}（不是本机问题，站点侧偶发断流，重试通常就好）：${message}`,
+          { retry_after: 3 },
         )
       }
 

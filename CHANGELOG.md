@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.2 — 2026-12-10（上游偶发断流自动恢复）
+
+- **根因查明**：`glm-5.3-flash` 报 `502 · The model stream was interrupted. Please retry.` 是**freemodel 上游自己返回的**，
+  实测 6 次里 1 次（约 1/6），响应为 `502 {"error":{"type":"api_error","message":"The model stream was interrupted..."}}`，
+  且发生在**首字节之前**（零输出、未计费）。插件此前原样透传，客户端只看到 502。
+- **修复**：识别这类「上游明示 retry + 零输出」的 5xx，自动重试 1 次（1.2 s 间隔）——与 `empty_answer` 同属安全重试
+  （上游没产出任何 token，不会双倍计费）。不是无脑重试 5xx：仅当 content-type 非 SSE、body 是 error JSON、
+  文案命中 `stream interrupted` / `please retry` / `overloaded` / `temporarily unavailable` 才重试。
+- 其它 5xx 翻成 `503 upstream_unstable`，消息直接点明「站点侧偶发断流，重试通常就好」，不再让用户以为是本机问题。
+- **加日志**：relay 的上游非 2xx 与重试现在通过 `ctx.client.app.log` 记录（`service=freemodel`），以后能直接从 magpie 日志定位。
+- 回归测试 17 → **19**：新增「断流 502 重试后恢复」「普通 5xx 不重试且给可读原因」。
+
 ## 0.3.1 — 2026-12-10（配额窗口去噪）
 
 - 去掉 `auth.usage` 里的「近 7 天用量」旁注窗口：宿主对没有 `used` 的窗口一律渲染成 `0%`，

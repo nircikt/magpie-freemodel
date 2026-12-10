@@ -220,7 +220,7 @@ test("relay 对 5xx 与连接失败不重试", async () => {
     body: JSON.stringify({ model: "gpt-6-luna", messages: [] }),
   })
   assert.equal(calls, 1, "5xx 只能打一次")
-  assert.equal(res.status, 502)
+  assert.equal(res.status, 503, "5xx 统一翻成 upstream_unstable")
 
   let connCalls = 0
   const relayErr = createRelay({
@@ -239,7 +239,61 @@ test("relay 对 5xx 与连接失败不重试", async () => {
   assert.equal(res2.status, 503)
 })
 
-// 回归：模型目录 inflight 去重 + 失败短 TTL
+// 回归：上游零输出断流（502 stream interrupted）重试一次即恢复
+test("relay 对上游『stream interrupted』零输出 502 重试一次", async () => {
+  let calls = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      calls += 1
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "The model stream was interrupted. Please retry.", type: "api_error" } }),
+          { status: 502, headers: { "content-type": "application/json; charset=utf-8" } },
+        )
+      }
+      return new Response('data: {"id":"x","object":"chat.completion.chunk"}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { "content-type": "text/event-stream; charset=utf-8" },
+      })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3-flash", messages: [], stream: true, max_tokens: 64 }),
+  })
+  assert.equal(calls, 2, "断流后重试一次")
+  assert.equal(res.status, 200)
+  assert.match(res.headers.get("content-type") ?? "", /event-stream/)
+  const text = await res.text()
+  assert.match(text, /\[DONE\]/)
+})
+
+// 回归：不可重试的 5xx 只打一次，并翻译成 upstream_unstable
+test("relay 对普通 5xx 不重试并给出可读原因", async () => {
+  let calls = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      calls += 1
+      return new Response(JSON.stringify({ error: { message: "internal error at edge", type: "api_error" } }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "claude-haiku-5.5", messages: [] }),
+  })
+  assert.equal(calls, 1)
+  assert.equal(res.status, 503)
+  const body = await res.json()
+  assert.equal(body.error.code, "upstream_unstable")
+  assert.match(body.error.message, /上游 500/)
+})
 test("catalog 并发只拉一次 /v1/models，失败后 30s 内不重拉", async () => {
   let hits = 0
   let fail = false
@@ -327,6 +381,7 @@ test("relay 正常 200 透传内容", async () => {
   assert.equal(res.status, 200)
   assert.deepEqual(await res.json(), JSON.parse(ok))
 })
+
 
 
 
