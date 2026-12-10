@@ -52,6 +52,9 @@ node scripts/live-check.mjs <session.json>
 
 - 站点会拒一次性邮箱域（`Temporary or disposable email domains are strictly not allowed`）。
 - dash 页里 TG 深链是内联 JSON，斜杠被转义（`https:\/\/t.me\/...`），正则要先 `\\/ -> /`。
-- `/v1/models` 在没有 TG 验证时也返回 200（24 个模型），但 `/v1/chat/completions` 会 403
+- `/v1/models` 在没有 TG 验证时也返回 200，但 `/v1/chat/completions` 会 403
   `telegram_verification_required` —— 别把“模型列表能拉到”当成“能用”。
-- 免费档只有 6 个模型；`gpt-6.2-astra` 按 1.5× 扣免费 tokens。
+- 免费档模型名单会变：2026-12-10 复核只剩 5 个（`gpt-6-luna` 已下线）。静态表只做离线兜底，
+  真实目录一律 `catalog.read()` 走 `/v1/models`。
+- 免费档 3 并发是硬限：`auth.maxConcurrency` 与 `package.json` 的 `magpie.maxConcurrency` 都必须 ≤3。
+- `gpt-6.2-astra` 按 1.5× 扣免费 tokens；推理型模型（GLM）`max_tokens` < 256 会 `empty_answer`。
