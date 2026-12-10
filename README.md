@@ -11,13 +11,13 @@
 
 | 能力 | 说明 |
 |---|---|
-| **三种登录** | ① 粘贴 `fm_` API Key（最快）② 邮箱 + 密码（**自动解滑片拼图**）③ 直接注册新号（同样自动解拼图，注册完自动拿到 Default API Key） |
+| **四种登录** | ① 粘贴 `fm_` API Key（最快）② 浏览器授权（Google 登录 / 已登录会话导入）③ 邮箱 + 密码（**自动解滑片拼图**）④ 直接注册新号（同样自动解拼图，注册完自动拿到 Default API Key） |
 | **模型反代** | `/v1/chat/completions`（含 SSE 流）、`/v1/models` 原样透传；错误面翻译成可执行提示 |
 | **1M 免费额度** | 读 `/api/telegram/status`，显示 allowance / used / 剩余；未解锁时给 Telegram 验证深链 |
 | **活动（真活动）** | 一次 Telegram 验证解锁 `1,000,000 tokens/月`；邀请返利：对方注册并验证后**双方各得 1M**，好友数无上限 |
 | **用量明细** | `/dashboard/usage/data?range=7d\|30d` 按天曲线 + 日志条数 |
 | **Key 管理** | 列出仪表盘里的 Key（id/名称/权限/限速/用量，密钥打码） |
-| **批量注册** | `register` 工具：一次最多 20 个账号，自动解拼图 → 建号 → 拿 `fm_` Key → 落盘 `~/.config/magpie/freemodel-accounts.json` |
+| **批量注册** | `register` 工具：单次 ≤3 个（返回 `remaining`/`nextOffset` 续跑），自动解拼图 → 建号 → 拿 `fm_` Key → 落盘 `~/.config/magpie/freemodel-accounts.json` |
 | **签到 hook** | 站点没有每日领取端点，这里**不造假签到**：只回读「本月剩余额度 / 未解锁提醒 / 30 天刷新」 |
 
 ---
@@ -77,7 +77,8 @@ magpie → Providers → FreeModel → 四选一：
 
 1. **粘贴 `fm_` API Key**：仪表盘 → API keys 复制，最快，不用密码。
 2. **浏览器授权（Google 登录 / 已登录会话导入）**：在浏览器走 `https://freemodel.in/auth/google/redirect`，
-   登完把 `PHPSESSID=…; fm_remember=…; fm_td=…` 整行贴进来，插件自动取出 Default API Key + Telegram 状态。
+   登完把 `PHPSESSID=…; fm_remember=…` 这整行会话 Cookie 贴进来，插件自动取出 Default API Key + Telegram 状态。
+   （会话识别只认 `PHPSESSID` 与 `fm_remember` 这两个；站点另发的 `fm_td` 不是会话凭据，贴了也不会被采用。）
    适合 Google 注册的号，也适合任何已在浏览器登录的号。
 3. **邮箱 + 密码**：插件自动解拼图、建会话、读出 Default API Key。
 4. **注册新账号**：给邮箱 + 密码（+ 可选显示名），插件自动注册并登录。
@@ -136,10 +137,14 @@ referral code=FM-XXXXXX  # 把本账号绑定到别人的邀请码（注册时�
 ## 自检
 
 ```bash
-node scripts/check.mjs                       # 交付前契约自检（28 项：manifest/图标/单工厂/模型声明/工具 schema/无本机路径/无明文密钥）
-node --test                                  # 17 条回归单测（relay 错误映射、max_tokens 兜底、目录缓存、usage 缓存、register 分批）
-node scripts/live-check.mjs <session.json>   # 真实站点跑：拼图→登录→Key→status/unlock/usage/referral/keys
+node scripts/check.mjs                       # 交付前契约自检（32 项：manifest/图标/单工厂/模型声明/工具 schema/无本机路径/无明文密钥）
+node --test --test-timeout=40000             # 55 条回归单测（relay 错误映射、max_tokens 兜底、目录缓存、usage 缓存、register 分批、stream_options 注入）
+node scripts/live-check.mjs <session.json>   # 真实站点跑：拼图→登录→Key→status/unlock/usage/referral/keys，
+                                             # 再真跑 relay /v1/models 与 /v1/chat/completions（含流内 usage 校验）
 ```
+
+> `scripts/check.mjs` 的「无明文密钥」与「无本机路径」两条是按真实 key 形态（`fm_<hex>`，无 `live_`/`test_`
+> 中缀）和任意盘符配的正则，别为了图省事改回去——改窄了就变成假通过，反而给后续改动放行。
 
 **已知上游行为**（实测，已固化进代码）：
 
