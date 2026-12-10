@@ -328,8 +328,10 @@ export function freeModelAuth({ fetchImpl = globalThis.fetch } = {}) {
             validate: (value) => {
               const v = String(value ?? "").trim()
               if (/^fm_[A-Za-z0-9_\-]{12,}$/.test(v)) return undefined
-              if (/PHPSESSID=|fm_remember=|fm_td=/.test(v)) return undefined
-              return "粘贴 fm_ 密钥，或浏览器里的整行 Cookie（含 PHPSESSID）"
+              // 只认真正的会话凭证：fm_td 不是会话，loginWithCookies 也不接受它。
+              // 放它过校验会让用户「先通过、再在回调里失败」，白跑一趟。
+              if (/PHPSESSID=|fm_remember=/.test(v)) return undefined
+              return "粘贴 fm_ 密钥，或浏览器里的整行 Cookie（含 PHPSESSID 或 fm_remember）"
             },
           },
         ]

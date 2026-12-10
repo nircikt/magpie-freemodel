@@ -272,7 +272,10 @@ function sseErrorResponse(message, code) {
   })
 }
 
-// 统一出口：流式走 200+SSE 错误帧（避免 host 重试），非流式走状态码
+// 统一出口：流式走 200+SSE 错误帧，非流式走状态码。
+// 注意（下面 FALLBACK_CHAIN 的注释有实测数据）：SSE 错误帧**并不能**避免 host 重试，
+// host 一样判失败重试 6 次。这里只在降级链全部用尽后作为最后出口——
+// 真正避免重试靠的是让请求成功（自动降级），不是靠错误帧的封装形式。
 function busyResponse(stream, status, code, message, extra = {}) {
   return stream ? sseErrorResponse(message, code) : errorResponse(status, code, message, extra)
 }

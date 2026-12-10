@@ -1070,3 +1070,44 @@ test("浏览器登录取不到邮箱时也不把完整 key 当账号标识", asy
   assert.ok(!auth.access.includes(KEY), "access 绝不能是完整 key")
   assert.equal(auth.key, KEY, "认证用的 key 仍要完整")
 })
+
+// BUG AA：validate 接受 fm_td 但 loginWithCookies 拒绝，用户先通过再失败
+test("浏览器登录的校验与回调要求一致：fm_td 不算会话凭证", async () => {
+  const { freeModelAuth, loginWithCookies } = await import("../src/auth.mjs")
+  const m = freeModelAuth({}).find((x) => x.label.includes("浏览器授权"))
+  const v = m.prompts[0].validate
+  assert.notEqual(v("fm_td=abc123; other=1"), undefined, "只有 fm_td 应被校验挡下，不能放进回调再失败")
+  assert.equal(v("PHPSESSID=abc; fm_td=1"), undefined, "带 PHPSESSID 应通过")
+  assert.equal(v("fm_remember=abc"), undefined, "带 fm_remember 应通过")
+  assert.equal(v("fm_live_synthetic0123456789abcdef"), undefined, "fm_ 密钥应通过")
+  assert.notEqual(v("随便一段文本"), undefined, "无关文本应被挡下")
+  // 校验通过的两种 Cookie 必须真能进回调（不再抛「没认出会话 Cookie」）
+  for (const c of ["PHPSESSID=abc", "fm_remember=abc"]) {
+    await assert.rejects(
+      () => loginWithCookies({ cookies: c, fetchImpl: async () => new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } }) }),
+      (e) => !/没认出会话 Cookie/.test(e.message),
+      `${c} 不应因「认不出 Cookie」被拒`,
+    )
+  }
+})
+
+// 四个登录方法的结构契约：authorize 必须快、网络只在 callback
+test("四个登录方法结构一致：oauth/auto、authorize 不触网、callback 才发请求", async () => {
+  const { freeModelAuth } = await import("../src/auth.mjs")
+  let touched = 0
+  const methods = freeModelAuth({ fetchImpl: async () => { touched++; return new Response("{}", { status: 200 }) } })
+  assert.equal(methods.length, 4)
+  for (const m of methods) {
+    assert.equal(m.type, "oauth")
+    assert.ok(Array.isArray(m.prompts) && m.prompts.length >= 1, `${m.label} 应有 prompts`)
+    const inputs = {}
+    for (const p of m.prompts) {
+      inputs[p.key] = p.key === "password" ? "YOUR_KEY_HERE" : p.key === "email" ? "a@b.com" : p.key === "key" || p.key === "secret" ? "{{SECRET_gv57h678}}" : "N"
+    }
+    const a = await m.authorize(inputs)
+    assert.equal(a.method, "auto")
+    assert.equal(typeof a.callback, "function")
+    assert.ok(a.instructions, `${m.label} 应给出 instructions`)
+  }
+  assert.equal(touched, 0, "authorize 阶段不得发起任何网络请求（网络只在 callback）")
+})

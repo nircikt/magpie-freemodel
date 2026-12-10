@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.8 — 2026-12-11（第七轮自检：登录方法定义 + 响应构造段）
+
+这轮审 auth.mjs 的四个登录方法定义（288–432）与 relay 的响应构造段。
+**1 个真行为 bug + 1 处误导性注释**，比前几轮少——这两块此前虽未逐行读，但写得较严。单测 50 → 52。
+
+- **AA（中）校验与回调要求不一致，用户「先通过再失败」**：
+  「浏览器授权」的 `validate` 接受 `/PHPSESSID=|fm_remember=|fm_td=/`，
+  但 `loginWithCookies` 只认 `PHPSESSID || fm_remember`——**fm_td 不是会话凭证**。
+  实测：粘贴 `fm_td=abc123; other=1` → 校验**通过**，回调却抛「没认出会话 Cookie」，白跑一趟。
+  修复：从 validate 去掉 fm_td，提示语同时点明两种可用凭证。
+- **AB（低，注释纠正）`busyResponse` 的注释与本项目实测结论相反**：
+  原注释写「流式走 200+SSE 错误帧（避免 host 重试）」，
+  但 6 行之后的 FALLBACK_CHAIN 注释有实测数据：**200+SSE error 帧一样被 host 判失败重试 6 次**。
+  自相矛盾的注释会误导后续改动（以为换个封装就能免重试）。
+  已改为说明：SSE 错误帧不能免重试，它只是降级链用尽后的最后出口；真正免重试靠让请求成功。
+
+本轮核实无误（未改，新增结构测试锁定）：四个登录方法均 `type:"oauth"` + `method:"auto"`，
+prompts 齐备、instructions 齐备，且 **authorize 阶段零网络请求**（实测 touched=0，网络只在 callback）——
+符合契约「authorize 要快」；`prependNotice` 用 pull 保持背压、上游中断给可读错误帧而非静默 close；
+`package.json` 的 `magpie.maxConcurrency=3` 与 `auth.maxConcurrency` 一致。
+
+测试作者失误记录（产品代码无误）：新测试里 fm_ 密钥用了占位符，
+其替换值含正则 `[A-Za-z0-9_\-]` 不允许的字符导致校验失败——合成 fixture 改用字面量即可。
 ## 0.4.7 — 2026-12-11（第六轮自检：登录方法主体，查出 2 个密钥泄露）
 
 这轮审 auth.mjs 的登录方法主体（46–190 / 268–423，此前只读过片段），查出 2 个**密钥泄露**。单测 48 → 50。
@@ -376,6 +399,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
