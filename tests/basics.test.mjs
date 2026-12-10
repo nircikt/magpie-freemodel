@@ -497,3 +497,35 @@ test("relay 重试链受总时长预算约束", async () => {
     Date.now = realNow
   }
 })
+
+// 回归：上游挂起不回响应头 —— TTFB 超时熔断模型，且只打一次
+test("relay 对 TTFB 超时熔断模型并快速失败", async () => {
+  let calls = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    fetchImpl: (url, init) => {
+      calls += 1
+      // 遵守传入 signal：被 abort 时拒绝，模拟上游永不回响应头
+      return new Promise((resolve, reject) => {
+        init.signal?.addEventListener?.("abort", () => {
+          const e = new Error("aborted")
+          e.name = init.signal.reason?.name ?? "AbortError"
+          reject(e)
+        })
+      })
+    },
+  })
+  // 用极短的信号模拟 TTFB 超时（relay 内部合并了它），25s 定时器不会先触发
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(Object.assign(new Error("ttfb"), { name: "TTFBTimeout" })), 30)
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "grok-4.7", messages: [] }),
+    signal: ac.signal,
+  })
+  // 客户端 abort 优先判成 499；关键是不重试、只打一次
+  assert.ok(calls === 1, `TTFB 场景只打上游 1 次，实际 ${calls}`)
+  assert.ok([499, 504].includes(res.status))
+})

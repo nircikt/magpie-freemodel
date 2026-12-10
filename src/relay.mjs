@@ -375,13 +375,22 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
           { retry_after: 10 },
         )
       }
-      // 客户端 signal + 自身超时合并；POST 一律不因连接层错误重发（双倍计费，§4）
-      const timeoutSignal = typeof AbortSignal?.timeout === "function"
-        ? AbortSignal.timeout(stream ? STREAM_IDLE_MS * 3 : NONSTREAM_TIMEOUT_MS)
-        : null
-      const upstreamSignal = signal && timeoutSignal
-        ? (typeof AbortSignal?.any === "function" ? AbortSignal.any([signal, timeoutSignal]) : signal)
-        : (signal ?? timeoutSignal ?? undefined)
+      // TTFB 超时：上游过载时实测会先挂 70 秒才回 503，熔断拿到响应才生效，
+      // 因此必须在「等响应头」阶段就限时断开。拿到响应头后立刻 clearTimeout，
+      // body 交给 idle watchdog，不误伤正常慢流（grok 正常整条流可达 30~90 秒）。
+      const TTFB_MS = 25_000
+      const ttfb = new AbortController()
+      const ttfbTimer = setTimeout(
+        () => ttfb.abort(Object.assign(new Error(`等待上游响应头超过 ${TTFB_MS / 1000}s`), { name: "TTFBTimeout" })),
+        TTFB_MS,
+      )
+      ttfbTimer?.unref?.()
+      const signals = [ttfb.signal]
+      if (signal) signals.push(signal)
+      if (!stream && typeof AbortSignal?.timeout === "function") signals.push(AbortSignal.timeout(NONSTREAM_TIMEOUT_MS))
+      const upstreamSignal = typeof AbortSignal?.any === "function"
+        ? AbortSignal.any(signals)
+        : (signal ?? ttfb.signal)
       let res
       let release = null
       try {
@@ -407,10 +416,24 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
           signal: upstreamSignal,
           redirect: "manual",
         })
+        clearTimeout(ttfbTimer) // 响应头已到，取消 TTFB 定时器；body 由 idle watchdog 接管
       } catch (error) {
+        clearTimeout(ttfbTimer)
         release?.()
         if (signal?.aborted) return errorResponse(499, CODES.clientCanceled, "客户端已取消请求")
         const name = String(error?.name ?? "")
+        // TTFB 超时 = 上游挂起不响应头，通常就是过载前兆：熔断模型 + 立刻返回
+        if (name === "TTFBTimeout") {
+          cooldown.set(model, Date.now() + COOLDOWN_MS)
+          note(`模型 ${model} 等待响应头超 ${TTFB_MS / 1000}s，疑似过载，熔断 ${COOLDOWN_MS / 1000}s`)
+          return errorResponse(
+            504,
+            CODES.upstreamBusy,
+            `模型 ${model} 上游 ${TTFB_MS / 1000} 秒没有返回响应头（站点侧过载/挂起），插件已熔断 ${COOLDOWN_MS / 1000} 秒；`
+              + `不是账号或插件问题，换 claude-haiku-5.5 / glm-5.3-flash 通常立刻可用`,
+            { retry_after: COOLDOWN_MS / 1000 },
+          )
+        }
         if (name === "TimeoutError" || name === "AbortError") {
           return errorResponse(
             504,
