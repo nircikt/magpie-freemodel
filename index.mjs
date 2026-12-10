@@ -37,6 +37,11 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
     }
   }
 
+  // 工具执行时把宿主的 abort（55s 硬限）透传到底层 fetch
+  const fetchFor = (signal) => (typeof signal?.addEventListener === "function" || signal?.aborted !== undefined
+    ? (url, init = {}) => fetchImpl(url, { ...init, signal: init.signal ?? signal })
+    : fetchImpl)
+
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
@@ -54,7 +59,8 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
     auth: {
       provider: PROVIDER,
       icon: ICON,
-      maxConcurrency: 4,
+      // 上游免费档硬限 3 并发（FREE_LIMITS.concurrent），给 4 会稳定吃 429
+      maxConcurrency: 3,
 
       methods: freeModelAuth({ fetchImpl }),
 
@@ -123,27 +129,27 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
       status: {
         description: "查看 FreeModel 账号：登录方式、fm_ 密钥（打码）、Telegram 验证状态、本月 1M 免费额度用量、可用模型与限速。",
         args: { type: "object", properties: {}, additionalProperties: false },
-        async execute() {
-          return JSON.stringify(await statusInfo({ fetchImpl }))
+        async execute(_args = {}, ctx2 = {}) {
+          return statusInfo({ fetchImpl: fetchFor(ctx2?.abort) })
         },
       },
       unlock: {
         description: "FreeModel 的「活动」：1M 免费额度需要一次 Telegram 验证。返回验证深链（@FreeModels_bbot）与当前状态；已在 Telegram 验证过则直接给额度。",
         args: { type: "object", properties: {}, additionalProperties: false },
-        async execute() {
-          return JSON.stringify(await unlockInfo({ fetchImpl }))
+        async execute(_args = {}, ctx2 = {}) {
+          return unlockInfo({ fetchImpl: fetchFor(ctx2?.abort) })
         },
       },
       usage: {
         description: "FreeModel 用量明细：按天曲线（请求数/tokens/成本/错误）与日志条数，可选 range=7d 或 30d。",
         args: {
           type: "object",
-          properties: { range: { type: "string", description: "7d 或 30d，默认 7d" } },
+          properties: { range: { type: "string", enum: ["7d", "30d"], description: "7d 或 30d，默认 7d" } },
           additionalProperties: false,
         },
-        async execute(args = {}) {
-          const range = String(args.range ?? "7d").trim() || "7d"
-          return JSON.stringify(await usageInfo({ range, fetchImpl }))
+        async execute(args = {}, ctx2 = {}) {
+          const range = String(args?.range ?? "7d").trim() === "30d" ? "30d" : "7d"
+          return usageInfo({ range, fetchImpl: fetchFor(ctx2?.abort) })
         },
       },
       referral: {
@@ -153,25 +159,26 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
           properties: { code: { type: "string", description: "要绑定的邀请码（FM-xxxxxx），可选" } },
           additionalProperties: false,
         },
-        async execute(args = {}) {
-          return JSON.stringify(await referralInfo({ code: args.code ?? "", fetchImpl }))
+        async execute(args = {}, ctx2 = {}) {
+          return referralInfo({ code: String(args?.code ?? ""), fetchImpl: fetchFor(ctx2?.abort) })
         },
       },
       keys: {
         description: "列出 FreeModel 仪表盘里的 API Key（id/名称/权限/限速/用量），密钥打码显示。",
         args: { type: "object", properties: {}, additionalProperties: false },
-        async execute() {
-          return JSON.stringify(await keysInfo({ fetchImpl }))
+        async execute(_args = {}, ctx2 = {}) {
+          return keysInfo({ fetchImpl: fetchFor(ctx2?.abort) })
         },
       },
       register: {
-        description: "批量注册 FreeModel 账号（自动解滑片拼图、自动建 Default API Key），密钥写入 ~/.config/magpie/freemodel-accounts.json，对话里只回显打码值。accounts 最多 20 条。",
+        description: "批量注册 FreeModel 账号（自动解滑片拼图、自动建 Default API Key），密钥写入 ~/.config/magpie/freemodel-accounts.json，对话里只回显打码值。单次最多 3 个（宿主工具限时 55 秒），注册更多请连续调用，remaining 会告诉你还剩多少。",
         args: {
           type: "object",
           properties: {
             accounts: {
               type: "array",
-              description: "账号列表",
+              description: "账号列表，单次最多 3 条",
+              maxItems: 3,
               items: {
                 type: "object",
                 properties: {
@@ -180,19 +187,25 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
                   name: { type: "string" },
                 },
                 required: ["email", "password"],
+                additionalProperties: false,
               },
             },
+            offset: { type: "integer", description: "本次从第几个开始（用于分批续跑），可选，默认 0" },
             emailSuffix: { type: "string", description: "备注用的域名后缀，可选" },
           },
           required: ["accounts"],
           additionalProperties: false,
         },
-        async execute(args = {}) {
-          return JSON.stringify(await registerMany({
-            accounts: Array.isArray(args.accounts) ? args.accounts : [],
-            emailSuffix: args.emailSuffix ?? "",
-            fetchImpl,
-          }))
+        async execute(args = {}, ctx2 = {}) {
+          const list = Array.isArray(args?.accounts) ? args.accounts : []
+          const offset = Number.isInteger(args?.offset) && args.offset > 0 ? args.offset : 0
+          const result = await registerMany({
+            accounts: list,
+            offset,
+            emailSuffix: String(args?.emailSuffix ?? ""),
+            fetchImpl: fetchFor(ctx2?.abort),
+          })
+          return result
         },
       },
     },

@@ -50,9 +50,10 @@ score(x) = |grad(x)| + 3 * max(0, mean(left 12 cols) - mean(right 12 cols))
 提交时带拟人轨迹 `trail`。
 
 **免费档硬约束**（官网 /docs/free-plan）：1,000,000 tokens / 30 天、30 RPM、400K TPM、
-并发 3、单请求 prompt ≤128K、**必须先做一次 Telegram 验证**。免费模型：
-`gpt-6.2-astra`（1.5× 计费）、`gpt-6-luna`、`claude-haiku-5.5`、`glm-5.3-flash`、
+并发 3、单请求 prompt ≤128K、**必须先做一次 Telegram 验证**。免费模型（2026-12-10 复核 `/v1/models`）：
+`gpt-6.2-astra`（1.5× 计费）、`claude-haiku-5.5`、`glm-5.3-flash`、
 `deepseek-v4.1-flash-1017`、`grok-4.7`。
+（`gpt-6-luna` 已于 2026-12-10 被站点下线，静态兜底表已同步；真实目录始终以 `/v1/models` 为准。）
 
 ---
 
@@ -98,8 +99,9 @@ unlock
 在 Telegram 打开 → 点 Start → bot 回 Verified。验证归 bot 那一侧，插件替不了你，
 但验证完 `status` / `checkin` 立刻能看到 `allowance=1,000,000`。
 
-**实测状态（2026-12-07）**：验证后 `verified:true / allowance:1,000,000`，
-`freemodel/gpt-6-luna` 与非流式/流式均返回 200，`freemodel/gpt-6.2-astra` 同样可用。
+**实测状态（2026-12-10）**：验证后 `verified:true / allowance:1,000,000`，
+`claude-haiku-5.5`、`glm-5.3-flash` 非流式 200（约 2.5–3.2 s），流式 200 正常分块；
+目录实读 5 个模型（`gpt-6-luna` 已下线）。
 
 ## 邀请返利
 
@@ -119,7 +121,7 @@ referral code=FM-XXXXXX  # 把本账号绑定到别人的邀请码（注册时�
 | `usage` | 按天用量（`range=7d\|30d`）+ 日志条数 |
 | `referral` | 邀请链接 / 绑定邀请码 |
 | `keys` | 仪表盘 Key 列表（打码） |
-| `register` | 批量注册（≤20/次，Key 只写文件不落对话） |
+| `register` | 批量注册（单次 ≤3 个，返回 `remaining`/`nextOffset` 续跑；Key 只写文件不落对话） |
 
 ## 错误码翻译
 
@@ -134,9 +136,16 @@ referral code=FM-XXXXXX  # 把本账号绑定到别人的邀请码（注册时�
 ## 自检
 
 ```bash
+node scripts/check.mjs                       # 交付前契约自检（28 项：manifest/图标/单工厂/模型声明/工具 schema/无本机路径/无明文密钥）
+node --test                                  # 17 条回归单测（relay 错误映射、max_tokens 兜底、目录缓存、usage 缓存、register 分批）
 node scripts/live-check.mjs <session.json>   # 真实站点跑：拼图→登录→Key→status/unlock/usage/referral/keys
-node --test                                  # 纯函数单测
 ```
+
+**已知上游行为**（实测，已固化进代码）：
+
+- 推理型模型（GLM 等）`max_tokens` 给小了会 `200 + empty_answer`；插件自动抬到 256 重试一次。
+- 上游挂起：非流式 300 s 整包超时、流式 120 s 空闲看门狗，都会主动断开并给明确错误码。
+- `POST /chat/completions` **只在 `empty_answer`（上游明确未产出）时重试一次**，连接失败/5xx/超时一律不重发（避免双倍计费）。
 
 ## 免责声明
 

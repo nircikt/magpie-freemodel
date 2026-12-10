@@ -9,7 +9,9 @@ import { formToken, pickApiKey, pickReferralLink } from "../src/http.mjs"
 import { telegramLink, keyOf, parseCookieString, pickEmail } from "../src/auth.mjs"
 import { modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
 import { buildUsage } from "../src/usage.mjs"
-import { createRelay } from "../src/relay.mjs"
+import { createRelay, createCatalog } from "../src/relay.mjs"
+import { createUsageReader } from "../src/usage.mjs"
+import { registerMany } from "../src/tools.mjs"
 
 // ---- 造一张带“缺口”的 PNG，验证解码 + 求解 ----
 function crc32(buf) {
@@ -168,6 +170,7 @@ test("relay 遇 empty_answer 自动抬高 max_tokens 重试并成功", async () 
       return new Response(seen.length === 1 ? empty : ok, { status: 200, headers: { "content-type": "application/json" } })
     },
   })
+  // 回归：正常 200 响应原样透传
   const res = await relay("https://freemodel.in/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "glm-5.3-flash", messages: [{ role: "user", content: "hi" }], max_tokens: 12 }),
@@ -189,6 +192,7 @@ test("relay 连续 empty_answer 返回 429 与可读原因", async () => {
       return new Response(empty, { status: 200, headers: { "content-type": "application/json" } })
     },
   })
+  // 回归：正常 200 响应原样透传
   const res = await relay("https://freemodel.in/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "glm-5.3-flash", messages: [], max_tokens: 8 }),
@@ -200,7 +204,114 @@ test("relay 连续 empty_answer 返回 429 与可读原因", async () => {
   assert.match(body.error.message, /推理型模型把 max_tokens 全用在思考上/)
 })
 
-// 回归：正常 200 响应原样透传
+// 回归：POST 遇到上游 5xx / 连接失败绝不重试（双倍计费，dsh-plugin-dev §4）
+test("relay 对 5xx 与连接失败不重试", async () => {
+  let calls = 0
+  const relay500 = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      calls += 1
+      return new Response("upstream boom", { status: 502, headers: { "content-type": "text/plain" } })
+    },
+  })
+  const res = await relay500("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6-luna", messages: [] }),
+  })
+  assert.equal(calls, 1, "5xx 只能打一次")
+  assert.equal(res.status, 502)
+
+  let connCalls = 0
+  const relayErr = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      connCalls += 1
+      throw new Error("ECONNRESET")
+    },
+  })
+  const res2 = await relayErr("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6-luna", messages: [] }),
+  })
+  assert.equal(connCalls, 1, "连接失败只能打一次")
+  assert.equal(res2.status, 503)
+})
+
+// 回归：模型目录 inflight 去重 + 失败短 TTL
+test("catalog 并发只拉一次 /v1/models，失败后 30s 内不重拉", async () => {
+  let hits = 0
+  let fail = false
+  let clock = 1_000_000
+  const catalog = createCatalog({
+    now: () => clock,
+    fetchImpl: async () => {
+      hits += 1
+      await new Promise((r) => setTimeout(r, 5))
+      if (fail) throw new Error("boom")
+      return new Response(JSON.stringify({ data: [{ id: "gpt-6-luna", name: "Luna", context_window: 1000 }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    },
+  })
+  const [a, b, c] = await Promise.all([catalog.read("k"), catalog.read("k"), catalog.read("k")])
+  assert.equal(hits, 1, "并发三次只拉一次")
+  assert.deepEqual(a, b)
+  assert.equal(Object.keys(c).length, 1)
+
+  // 失败：短 TTL 内不再重拉
+  fail = true
+  clock += 10 * 60_000 + 1  // 过掉正常 TTL
+  await catalog.read("k")
+  const afterFail = hits
+  clock += 10_000            // 10s 后（< 30s 失败 TTL）
+  await catalog.read("k")
+  assert.equal(hits, afterFail, "失败后 30s 内不重拉")
+  clock += 25_000            // 累计 35s > 30s
+  await catalog.read("k")
+  assert.equal(hits, afterFail + 1, "失败 TTL 过期后重试")
+})
+
+// 回归：usage 失败只缓存 5s
+test("usage 读取失败后 5s 就会重试", async () => {
+  let hits = 0
+  let clock = 1_000_000
+  const reader = createUsageReader({
+    now: () => clock,
+    fetchImpl: async () => {
+      hits += 1
+      throw new Error("offline")
+    },
+  })
+  const auth = { access: "u@example.com", key: "fm_testkey0123456789abcdef", metadata: { email: "u@example.com" } }
+  await reader.read(auth)
+  const first = hits
+  clock += 3_000
+  await reader.read(auth)
+  assert.equal(hits, first, "3s 内用缓存")
+  clock += 3_000
+  await reader.read(auth)
+  assert.equal(hits, first + 1, "5s 后重试")
+})
+
+// 回归：批量注册单次上限 3 + 续跑偏移
+test("registerMany 单次最多 3 个并给 nextOffset", async () => {
+  const accounts = [1, 2, 3, 4, 5].map((i) => ({ email: `u${i}@example.com`, password: "x" }))
+  const out = await registerMany({
+    accounts,
+    perCall: 3,
+    fetchImpl: async () => {
+      throw new Error("no network in test")
+    },
+  })
+  assert.equal(out.processed, 3, "单次只处理 3 个（宿主工具 55s）")
+  assert.equal(out.results.length, 3)
+  assert.equal(out.remaining, 2)
+  assert.equal(out.nextOffset, 3)
+  assert.match(out.hint, /还剩 2 个未注册/)
+})
 test("relay 正常 200 透传内容", async () => {
   const ok = JSON.stringify({ id: "x", choices: [{ message: { content: "HI" } }] })
   const relay = createRelay({
@@ -208,6 +319,7 @@ test("relay 正常 200 透传内容", async () => {
     sleepImpl: async () => {},
     fetchImpl: async () => new Response(ok, { status: 200, headers: { "content-type": "application/json" } }),
   })
+  // 回归：正常 200 响应原样透传
   const res = await relay("https://freemodel.in/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "gpt-6-luna", messages: [] }),
@@ -215,5 +327,6 @@ test("relay 正常 200 透传内容", async () => {
   assert.equal(res.status, 200)
   assert.deepEqual(await res.json(), JSON.parse(ok))
 })
+
 
 

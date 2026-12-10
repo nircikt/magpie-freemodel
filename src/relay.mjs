@@ -9,11 +9,16 @@
 import { ORIGIN, BASE, PROVIDER, modelsForProvider, modelEntryFromApi, stripModelPrefix } from "./context.mjs"
 import { keyOf } from "./auth.mjs"
 
+// 超时预算（dsh-plugin-dev §4：POST 不重试，必须真正 abort 底层 fetch）
+const NONSTREAM_TIMEOUT_MS = 300_000   // 非流式整包上限（astra 实测 40s，留足）
+const STREAM_IDLE_MS = 120_000         // 流式空闲看门狗：这么久没有新 chunk 就断开
+
 export const CODES = Object.freeze({
   signInRequired: "sign_in_required",
   sessionExpired: "session_expired",
   upstreamUnavailable: "upstream_unavailable",
   upstreamError: "upstream_error",
+  upstreamStalled: "upstream_stalled",
   rateLimited: "rate_limited",
   invalidRequest: "invalid_request",
   notImplemented: "not_implemented",
@@ -51,6 +56,90 @@ async function bodyTextOf(input, init) {
   if (body && typeof body.getReader === "function") return new Response(body).text()
   if (input instanceof Request) return input.text()
   return ""
+}
+
+// 流式空闲看门狗：上游「首字节后不再吐数据」是 new-api/中转栈常见故障，
+// Promise.race 只管首字节不够用（dsh-plugin-dev §4 / C4）。
+function withIdleWatchdog(res, idleMs, model) {
+  if (!res?.body || typeof ReadableStream !== "function") return res
+  const reader = res.body.getReader()
+  const encoder = new TextEncoder()
+  let timer = null
+  let stalled = false
+  const arm = (controller) => {
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(async () => {
+      stalled = true
+      try {
+        await reader.cancel()
+      } catch {
+        // 上游已经断了
+      }
+      try {
+        const payload = {
+          error: {
+            message: `FreeModel 上游 ${Math.round(idleMs / 1000)} 秒没有新数据（模型 ${model} 挂起），本条流已断开，可重试或换模型`,
+            type: "freemodel_error",
+            code: CODES.upstreamStalled,
+          },
+        }
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+      } catch {
+        // controller 已关闭
+      }
+      try {
+        controller.close()
+      } catch {
+        // 已关闭
+      }
+    }, idleMs)
+  }
+  const stream = new ReadableStream({
+    start(controller) {
+      arm(controller)
+    },
+    async pull(controller) {
+      let chunk
+      try {
+        chunk = await reader.read()
+      } catch (error) {
+        if (timer) clearTimeout(timer)
+        if (!stalled) {
+          try {
+            controller.error(error)
+          } catch {
+            // 已关闭
+          }
+        }
+        return
+      }
+      if (timer) clearTimeout(timer)
+      if (stalled) return
+      if (chunk.done) {
+        try {
+          controller.close()
+        } catch {
+          // 已关闭
+        }
+        return
+      }
+      arm(controller)
+      try {
+        controller.enqueue(chunk.value)
+      } catch {
+        // 已关闭
+      }
+    },
+    cancel() {
+      if (timer) clearTimeout(timer)
+      try {
+        reader.cancel()
+      } catch {
+        // 已断开
+      }
+    },
+  })
+  return new Response(stream, { status: res.status, headers: res.headers })
 }
 
 export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
@@ -120,20 +209,31 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
     const sleep = sleepImpl
 
     async function send(attempt = 1) {
+      // 客户端 signal + 自身超时合并；POST 一律不因连接层错误重发（双倍计费，§4）
+      const timeoutSignal = typeof AbortSignal?.timeout === "function"
+        ? AbortSignal.timeout(stream ? STREAM_IDLE_MS * 3 : NONSTREAM_TIMEOUT_MS)
+        : null
+      const upstreamSignal = signal && timeoutSignal
+        ? (typeof AbortSignal?.any === "function" ? AbortSignal.any([signal, timeoutSignal]) : signal)
+        : (signal ?? timeoutSignal ?? undefined)
       let res
       try {
         res = await fetchImpl(`${BASE}/chat/completions${search}`, {
           method: "POST",
           headers,
           body: outBody,
-          signal,
+          signal: upstreamSignal,
           redirect: "manual",
         })
       } catch (error) {
         if (signal?.aborted) return errorResponse(499, CODES.clientCanceled, "客户端已取消请求")
-        if (attempt < 2) {
-          await sleep(1200)
-          return send(attempt + 1)
+        const name = String(error?.name ?? "")
+        if (name === "TimeoutError" || name === "AbortError") {
+          return errorResponse(
+            504,
+            CODES.upstreamStalled,
+            `FreeModel 上游 ${Math.round(NONSTREAM_TIMEOUT_MS / 1000)} 秒没有回完整响应（模型 ${model} 挂起），已断开`,
+          )
         }
         return errorResponse(503, CODES.upstreamUnavailable, `连接 freemodel.in 失败：${error?.message ?? error}`)
       }
@@ -141,8 +241,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       const ctype = String(res.headers.get("content-type") || "")
       const isSse = /text\/event-stream/i.test(ctype)
 
-      // 真 SSE 且 2xx：原样透传，不读流
-      if (isSse && res.ok) return res
+      // 真 SSE 且 2xx：原样透传（零拷贝），只加空闲看门狗
+      if (isSse && res.ok) return withIdleWatchdog(res, STREAM_IDLE_MS, model)
 
       const textBody = await res.text().catch(() => "")
       let parsed = null
@@ -162,6 +262,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         if (attempt < 2) {
           // 实测（2026-12-07）：glm-5.3-flash 是推理型，max_tokens≤12 时预算全给 reasoning，
           // 正文为空 → 上游报 empty_answer。此时把 max_tokens 抬到 256 再试，通常立刻正常。
+          // 这是唯一允许对 chat/completions 重试的情形：上游明确「没有产出答案」，未计费。
           const asked = Number(currentBody?.max_tokens ?? currentBody?.max_completion_tokens ?? 0)
           if (!Number.isFinite(asked) || asked < MIN_TOKENS_FOR_REASONING) {
             currentBody.max_tokens = MIN_TOKENS_FOR_REASONING
@@ -180,15 +281,9 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         )
       }
 
-      // 上游 5xx：重试一次再透传
-      if (res.status >= 500 && attempt < 2) {
-        await sleep(1500)
-        return send(attempt + 1)
-      }
-
       // HTTP 200 但带 error 体（其它情况）
       if (res.status === 200 && parsed?.error) {
-        return errorResponse(502, "upstream_error", `FreeModel 返回了错误体（HTTP 200）：${message}`)
+        return errorResponse(502, CODES.upstreamError, `FreeModel 返回了错误体（HTTP 200）：${message}`)
       }
 
       if (res.ok) {
@@ -238,18 +333,21 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
   }
 }
 
-// 模型目录缓存：auth 时拉一次 /v1/models，provider.models() 直接用
-export function createCatalog({ fetchImpl = globalThis.fetch, ttlMs = 10 * 60_000, now = () => Date.now() } = {}) {
-  let cache = { at: 0, models: null, key: "" }
+// 模型目录缓存：TTL 10min / 失败短 TTL 30s / inflight 去重（dsh-plugin-dev §5）
+export function createCatalog({ fetchImpl = globalThis.fetch, ttlMs = 10 * 60_000, failTtlMs = 30_000, now = () => Date.now() } = {}) {
+  let cache = { at: 0, models: null, key: "", failed: false }
+  let inflight = null
+  let inflightKey = ""
 
-  async function read(key) {
-    if (!key) return null
-    if (cache.models && cache.key === key && now() - cache.at < ttlMs) return cache.models
+  async function load(key) {
     try {
       const res = await fetchImpl(`${BASE}/models`, {
-        headers: { authorization: `Bearer ${key}`, accept: "application/json", "user-agent": "magpie-freemodel/0.1" },
+        headers: { authorization: `Bearer ${key}`, accept: "application/json", "user-agent": "magpie-freemodel/0.3" },
       })
-      if (!res.ok) return cache.models
+      if (!res.ok) {
+        cache = { ...cache, at: now(), key, failed: true }
+        return cache.models
+      }
       const json = await res.json()
       const list = Array.isArray(json?.data) ? json.data : []
       const out = {}
@@ -258,13 +356,29 @@ export function createCatalog({ fetchImpl = globalThis.fetch, ttlMs = 10 * 60_00
         if (entry) out[entry.id] = entry
       }
       if (Object.keys(out).length > 0) {
-        cache = { at: now(), models: out, key }
+        cache = { at: now(), models: out, key, failed: false }
         return out
       }
+      cache = { ...cache, at: now(), key, failed: true }
       return cache.models
     } catch {
+      cache = { ...cache, at: now(), key, failed: true }
       return cache.models
     }
+  }
+
+  async function read(key) {
+    if (!key) return null
+    const ttl = cache.failed ? failTtlMs : ttlMs
+    if (cache.models && cache.key === key && now() - cache.at < ttl) return cache.models
+    // 并发请求共享同一次拉取，避免 loader 里的预热把 /v1/models 打爆
+    if (inflight && inflightKey === key) return inflight
+    inflightKey = key
+    inflight = load(key).finally(() => {
+      inflight = null
+      inflightKey = ""
+    })
+    return inflight
   }
 
   return { read, current: () => cache.models }

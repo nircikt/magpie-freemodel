@@ -98,3 +98,29 @@
 - **修复**：relay 遇 `empty_answer`/`overloaded_error`/“no answer” 时，若本次 `max_tokens < 256`，
   自动抬到 256 重试一次；仍空才返回 429 `empty_answer`，消息里直接点明「推理型模型把 max_tokens 全用在思考上」。
 - **回归测试**：13 条（新增「抬高 max_tokens 重试并成功」与「连续空答案返回可读 429」）。
+
+## 0.3.0 — 2026-12-10（按 dsh-plugin-dev 全面自检后的一次性加固）
+
+对照 `dsh-plugin-dev` 契约与 62 项交付自检，修掉 9 处不合规/隐患，并补齐自检脚本：
+
+**违反契约（必须修）**
+1. `maxConcurrency: 4` → **3**（上游免费档硬限 3 并发，给 4 会稳定吃 429；package.json 与 auth 两处同步）。
+2. **删掉 POST 的连接失败/5xx 重试**。原来对 `chat/completions` 的 503/连接错误各重试一次 = 双倍计费风险；
+   现在只有 `empty_answer`（上游明确未产出答案、未计费）允许重试一次并把 `max_tokens` 抬到 256。
+3. **模型声明五类布尔**：`capabilities.input/output` 补齐 `text/image/audio/video/pdf` 五类布尔
+   （原来只写 `{text,image}`，会回退 models.dev 投票）；`attachment` 改为「能否收文件」而非「只要不是 text」；
+   去掉顶层多余 `toolcall`（config 静态只认 `tool_call`）。
+4. **上游超时**：非流式 300 s 整包超时（`AbortSignal.timeout` 与客户端 signal 合并）、流式 **120 s 空闲看门狗**
+   （只认真实 chunk 续期，挂起时主动断开并给 `upstream_stalled`）。原来靠客户端自己等。
+5. **模型目录缓存**：失败短 TTL 30 s + inflight 去重（loader 预热不再把 `/v1/models` 打爆）。
+6. **usage 缓存**：失败只缓存 5 s（原来失败也缓存 60 s），且两个上游请求改为并行。
+7. **usage 窗口语义**：「近 7 天」不再把「已用 tokens」塞进 `balance` 冒充余额，改为 `aside` 旁注窗口
+   （`amount`+`display`，不给 `used`/`balance`），避免污染路由。
+8. **工具返回普通对象**（原来 `JSON.stringify` 成字符串），并按契约透传 `ctx.abort` 到底层 fetch（宿主 55 s 硬限）。
+9. **批量注册分批**：单次 ≤3 个 + 45 s 软预算，返回 `remaining` / `nextOffset` / `hint` 续跑
+   （原来允许 20 个 × 8~15 s，必然超过宿主 55 s 工具上限被杀）。
+
+**新增**
+- `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
+- 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
+- **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。

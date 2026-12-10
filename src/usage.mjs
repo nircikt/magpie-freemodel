@@ -48,9 +48,11 @@ export function buildUsage({ auth, tg, series } = {}) {
     const tokens = recent.reduce((s, d) => s + (Number(d.tokens) || 0), 0)
     const requests = recent.reduce((s, d) => s + (Number(d.requests) || 0), 0)
     windows.push({
-      name: "近 7 天",
-      balance: tokens,
+      // 旁注窗口：只报「用了多少」，不冒充剩余额度（used/balance 都不给，避免污染路由）
+      name: "近 7 天用量",
+      amount: tokens,
       unit: "tokens",
+      aside: true,
       display: `${fmt(requests)} 次请求 · ${fmt(tokens)} tokens`,
     })
   }
@@ -67,35 +69,35 @@ export function buildUsage({ auth, tg, series } = {}) {
   }
 }
 
-export function createUsageReader({ fetchImpl = globalThis.fetch, ttlMs = ME_TTL_MS, now = () => Date.now() } = {}) {
-  let cache = { at: 0, authId: "", value: null }
+export function createUsageReader({
+  fetchImpl = globalThis.fetch,
+  ttlMs = ME_TTL_MS,          // 成功缓存 60s
+  failTtlMs = 5_000,          // 失败只缓存 5s（dsh-plugin-dev §4）
+  now = () => Date.now(),
+} = {}) {
+  let cache = { at: 0, authId: "", value: null, failed: false }
 
   async function read(auth) {
     const key = keyOf(auth)
     if (!key) return { error: "未登录 FreeModel", windows: [] }
     const cookies = cookiesOf(auth)
     const authId = `${emailOf(auth)}|${key.slice(0, 8)}`
+    const ttl = cache.failed ? failTtlMs : ttlMs
 
-    if (cache.value && cache.authId === authId && now() - cache.at < ttlMs) return cache.value
+    if (cache.value && cache.authId === authId && now() - cache.at < ttl) return cache.value
 
     const client = sessionClient({ fetchImpl, cookies })
-    let tg = null
-    let series = null
-    try {
-      tg = await client.telegramStatus()
-    } catch {
-      tg = null
-    }
-    if (Object.keys(cookies).length > 0) {
-      try {
-        const u = await client.usage("7d")
-        series = u.series
-      } catch {
-        series = null
-      }
-    }
+    const hasSession = Object.keys(cookies).length > 0
+    // 两个请求并行，省掉一半等待
+    const [tgRes, usageRes] = await Promise.allSettled([
+      client.telegramStatus(),
+      hasSession ? client.usage("7d") : Promise.resolve(null),
+    ])
+    const tg = tgRes.status === "fulfilled" ? tgRes.value : null
+    const series = usageRes.status === "fulfilled" ? usageRes.value?.series ?? null : null
+    const failed = tgRes.status !== "fulfilled"
     const value = buildUsage({ auth, tg, series })
-    cache = { at: now(), authId, value }
+    cache = { at: now(), authId, value, failed }
     return value
   }
 

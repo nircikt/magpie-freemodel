@@ -253,10 +253,26 @@ export async function keysInfo({ fetchImpl = globalThis.fetch, store = readStore
 }
 
 // 批量注册入口：注册 -> 自动登录 -> 自动拿 fm_ -> 落盘（key 只写文件，不进对话）
-export async function registerMany({ accounts = [], emailSuffix = "", fetchImpl = globalThis.fetch } = {}) {
+// 宿主工具硬限 55s，单次最多 3 个 + 45s 软预算；超出的部分通过 nextOffset/remaining 续跑
+export async function registerMany({
+  accounts = [],
+  offset = 0,
+  emailSuffix = "",
+  fetchImpl = globalThis.fetch,
+  perCall = 3,
+  budgetMs = 45_000,
+} = {}) {
+  const start = Number.isInteger(offset) && offset > 0 ? offset : 0
+  const slice = accounts.slice(start, start + perCall)
+  const deadline = Date.now() + budgetMs
   const results = []
   const saved = []
-  for (const item of accounts.slice(0, 20)) {
+  let timedOut = false
+  for (const item of slice) {
+    if (Date.now() > deadline) {
+      timedOut = true
+      break
+    }
     const email = String(item.email ?? "").trim()
     const password = String(item.password ?? "").trim()
     if (!email || !password) {
@@ -300,5 +316,19 @@ export async function registerMany({ accounts = [], emailSuffix = "", fetchImpl 
       // 落盘失败不影响返回
     }
   }
-  return { ok: results.some((r) => r.ok), registered: saved.length, results, accountsFile: ACCOUNTS_PATH }
+  const done = start + results.length
+  const remaining = Math.max(0, accounts.length - done)
+  return {
+    ok: results.some((r) => r.ok),
+    registered: saved.length,
+    results,
+    processed: results.length,
+    remaining,
+    nextOffset: remaining > 0 ? done : null,
+    timedOut: timedOut || undefined,
+    hint: remaining > 0
+      ? `还剩 ${remaining} 个未注册：再调一次并在 offset 里填 ${done}（每次最多 ${perCall} 个，宿主工具限时 55 秒）`
+      : undefined,
+    accountsFile: ACCOUNTS_PATH,
+  }
 }

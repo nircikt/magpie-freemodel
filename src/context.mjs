@@ -11,10 +11,10 @@ export const SDK = "@ai-sdk/openai-compatible"
 export const ICON =
   "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM2ZDVlZmMiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMyMmQzZWUiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjMwIiBmaWxsPSJ1cmwoI2cpIi8+PGNpcmNsZSBjeD0iNjQiIGN5PSI2NCIgcj0iNDYiIGZpbGw9IiNmZmZmZmYiIG9wYWNpdHk9IjAuMTAiLz48dGV4dCB4PSI2NCIgeT0iODQiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZvbnQtZmFtaWx5PSInU2Vnb2UgVUknLCBIZWx2ZXRpY2EsIEFyaWFsLCBzYW5zLXNlcmlmIiBmb250LXNpemU9IjQ4IiBmb250LXdlaWdodD0iNzAwIiBsZXR0ZXItc3BhY2luZz0iMSIgZmlsbD0iI2ZmZmZmZiI+Rk08L3RleHQ+PC9zdmc+"
 
-// 实测：免费档可用的模型（以 /v1/models 为准，这里只做离线兜底）
+// 实测：免费档可用的模型（2026-12-10 复核 /v1/models：已下线 gpt-6-luna，剩 5 个）
+// 这里只做离线兜底，真实目录以 /v1/models 为准（catalog 10min 缓存）
 export const FREE_MODELS = Object.freeze([
   { id: "gpt-6.2-astra", name: "GPT-6.2 Astra", rate: "1.5×" },
-  { id: "gpt-6-luna", name: "GPT-6 Luna" },
   { id: "claude-haiku-5.5", name: "Claude Haiku 5.5" },
   { id: "glm-5.3-flash", name: "GLM 5.3 Flash" },
   { id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" },
@@ -41,6 +41,8 @@ export const ME_TTL_MS = 60_000
 
 export function modelEntry(def, base = BASE) {
   const id = def.id
+  const input = { text: true, image: true, audio: false, video: false, pdf: false }
+  const output = { text: true, image: false, audio: false, video: false, pdf: false }
   return {
     id,
     name: def.name || id,
@@ -50,7 +52,6 @@ export function modelEntry(def, base = BASE) {
     ...(def.rate ? { rate: def.rate } : {}),
     limit: { context: def.contextK ? def.contextK * 1000 : 1_000_000, output: 32_768 },
     tool_call: true,
-    toolcall: true,
     attachment: true,
     modalities: { input: ["text", "image"], output: ["text"] },
     capabilities: {
@@ -58,8 +59,8 @@ export function modelEntry(def, base = BASE) {
       reasoning: true,
       toolcall: true,
       attachment: true,
-      input: { text: true, image: true },
-      output: { text: true },
+      input,
+      output,
     },
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
   }
@@ -80,6 +81,8 @@ export function modelEntryFromApi(m) {
   const caps = Array.isArray(m?.capabilities) ? m.capabilities : []
   const mods = Array.isArray(m?.input_modalities) ? m.input_modalities : ["text"]
   const ctx = Number(m?.context_window) || 1_000_000
+  const seesImage = mods.includes("image")
+  const seesFile = seesImage || mods.includes("pdf")
   return {
     id,
     name: String(m?.name || id),
@@ -89,16 +92,21 @@ export function modelEntryFromApi(m) {
     free: true,
     limit: { context: ctx, output: 32_768 },
     tool_call: caps.includes("tools"),
-    toolcall: caps.includes("tools"),
-    attachment: mods.some((x) => x !== "text"),
+    attachment: seesFile,
     modalities: { input: mods, output: ["text"] },
     capabilities: {
       temperature: true,
       reasoning: caps.includes("reasoning"),
       toolcall: caps.includes("tools"),
-      attachment: mods.some((x) => x !== "text"),
-      input: Object.fromEntries(mods.map((x) => [x, true])),
-      output: { text: true },
+      attachment: seesFile,
+      input: {
+        text: mods.includes("text"),
+        image: seesImage,
+        audio: mods.includes("audio"),
+        video: mods.includes("video"),
+        pdf: mods.includes("pdf"),
+      },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
     },
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
   }
