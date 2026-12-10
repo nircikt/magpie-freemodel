@@ -43,19 +43,9 @@ export function buildUsage({ auth, tg, series } = {}) {
     })
   }
 
-  if (series?.series?.length) {
-    const recent = series.series.slice(-7)
-    const tokens = recent.reduce((s, d) => s + (Number(d.tokens) || 0), 0)
-    const requests = recent.reduce((s, d) => s + (Number(d.requests) || 0), 0)
-    windows.push({
-      // 旁注窗口：只报「用了多少」，不冒充剩余额度（used/balance 都不给，避免污染路由）
-      name: "近 7 天用量",
-      amount: tokens,
-      unit: "tokens",
-      aside: true,
-      display: `${fmt(requests)} 次请求 · ${fmt(tokens)} tokens`,
-    })
-  }
+  // 「近 7 天」不放进 windows：宿主会把没有 used 的窗口渲染成 0%，
+  // 而这是「用量旁注」不是配额窗口（dsh-plugin-dev §4：没报 used 就绝不填 0）。
+  // 按天明细走 `usage` 工具（range=7d|30d），配额窗口只报真实 used/limit。
 
   const nowMs = Date.now()
   const startMs = Number(series?.start) ? Number(series.start) * 1000 : 0

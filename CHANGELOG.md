@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-10（配额窗口去噪）
+
+- 去掉 `auth.usage` 里的「近 7 天用量」旁注窗口：宿主对没有 `used` 的窗口一律渲染成 `0%`，
+  实测出现「近 7 天用量 0%（73 次请求 · 126,578 tokens）」这种自相矛盾的显示。
+  现在配额只报真实窗口（免费额度 used/limit），按天明细走 `usage` 工具。
+- 实测：`magpie quota refresh freemodel` → `免费额度（每 30 天） 13% (126,578 / 1,000,000 tokens)`。
+
 ## 0.2.4 — 2026-12-07（改名 + 修图标）
 
 - **显示名 `magpie-FreeModel` → `FreeModel`**（`package.json` 的 `magpie.name`；provider 名本来就是 FreeModel）。
