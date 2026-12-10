@@ -6,7 +6,7 @@
 //   429 -> 免费档 30 RPM / 400K TPM / 3 并发
 //   某模型免费档不可用： 403 permission_error upgrade_required
 
-import { ORIGIN, BASE, PROVIDER, modelsForProvider, modelEntryFromApi, stripModelPrefix } from "./context.mjs"
+import { ORIGIN, BASE, PROVIDER, FREE_MODELS, modelsForProvider, modelEntryFromApi, stripModelPrefix } from "./context.mjs"
 import { keyOf } from "./auth.mjs"
 
 // 超时预算（dsh-plugin-dev §4：POST 不重试，必须真正 abort 底层 fetch）
@@ -489,12 +489,15 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
     let fallbackNotice = null
 
     // 挑一个未熔断的健康替代模型
-    const pickFallback = (exclude) => FALLBACK_CHAIN.find((m) => m !== exclude && cooldownLeft(m) === 0) ?? null
+    const triedModels = new Set([model])
+    const pickFallback = (exclude) =>
+      FALLBACK_CHAIN.find((m) => m !== exclude && !triedModels.has(m) && cooldownLeft(m) === 0) ?? null
     // 切到替代模型：改写请求体并重发（depth 限制最多 2 跳）
     const switchTo = (alt, reason, depth) => {
       note(`模型 ${model} 不可用（${reason}），自动降级到 ${alt}`)
       fallbackNotice = `⚠️ 模型 ${model} 上游暂时不可用（${reason}），已自动改用 ${alt} 回答。\n\n`
       model = alt
+      triedModels.add(alt)
       currentBody = { ...currentBody, model: alt }
       outBody = JSON.stringify(currentBody)
       return send(1, depth + 1)
@@ -759,6 +762,9 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       }
       if (upstreamSaysRetry) {
         note(`FreeModel 上游 ${res.status} 连续 ${attempt} 次拒绝：${message}`)
+        // 回错误会被宿主重试 6 次拖到 ~60s；先试降级（与过载分支同一策略）
+        const altRetry = depth < MAX_FALLBACK ? pickFallback(model) : null
+        if (altRetry) return switchTo(altRetry, `连续 ${attempt} 次断流 ${res.status}`, depth)
         return errorResponse(
           503,
           CODES.upstreamBusy,
@@ -769,6 +775,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
 
       if (res.status >= 500) {
         note(`FreeModel 上游 ${res.status}：${message}`)
+        const alt5xx = depth < MAX_FALLBACK ? pickFallback(model) : null
+        if (alt5xx) return switchTo(alt5xx, `上游 ${res.status}`, depth)
         return errorResponse(
           503,
           CODES.upstreamUnstable,
@@ -779,6 +787,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
 
       // HTTP 200 但带 error 体（其它情况）
       if (res.status === 200 && parsed?.error) {
+        const alt200 = depth < MAX_FALLBACK ? pickFallback(model) : null
+        if (alt200) return switchTo(alt200, `HTTP 200 带错误体（${code || "unknown"}）`, depth)
         return errorResponse(502, CODES.upstreamError, `FreeModel 返回了错误体（HTTP 200）：${message}`)
       }
 
@@ -807,7 +817,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         return errorResponse(
           429,
           "upgrade_required",
-          `模型 ${model} 不在免费档（免费档只有 GPT-6.2 Astra / GPT-6 Luna / Claude Haiku 5.5 / GLM-5.3 Flash / DeepSeek V4.1 Flash / Grok 4.7）：${message}`,
+          `模型 ${model} 不在免费档（当前免费档：${FREE_MODELS.map((m) => m.id).join(" / ")}）：${message}`,
           { retry_after: 300 },
         )
       }

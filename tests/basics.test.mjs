@@ -7,7 +7,7 @@ import { decodePng } from "../src/png.mjs"
 import { solvePuzzle, humanTrail } from "../src/captcha.mjs"
 import { createHttp, formToken, pickApiKey, pickReferralLink } from "../src/http.mjs"
 import { telegramLink, keyOf, parseCookieString, pickEmail } from "../src/auth.mjs"
-import { modelEntry, modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
+import { FREE_MODELS, modelEntry, modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
 import { buildUsage } from "../src/usage.mjs"
 import { createCheckinHook } from "../src/checkin.mjs"
 import { redirectMeansSuccess } from "../src/client.mjs"
@@ -208,22 +208,27 @@ test("relay 连续 empty_answer 返回 429 与可读原因", async () => {
 })
 
 // 回归：POST 遇到上游 5xx / 连接失败绝不重试（双倍计费，dsh-plugin-dev §4）
-test("relay 对 5xx 不重试、对建连 RST 安全重试", async () => {
+test("relay 对 5xx 不重试同一模型、对建连 RST 安全重试", async () => {
   let calls = 0
+  const tried = []
   const relay500 = createRelay({
     getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
     sleepImpl: async () => {},
-    fetchImpl: async () => {
+    cooldownStore: new Map(),
+    fetchImpl: async (url, init) => {
       calls += 1
+      tried.push(JSON.parse(init.body).model)
       return new Response("upstream boom", { status: 502, headers: { "content-type": "text/plain" } })
     },
   })
   const res = await relay500("https://freemodel.in/v1/chat/completions", {
     method: "POST",
-    body: JSON.stringify({ model: "gpt-6-luna", messages: [] }),
+    body: JSON.stringify({ model: "grok-4.7", messages: [] }),
   })
-  assert.equal(calls, 1, "5xx 只能打一次")
-  assert.equal(res.status, 503, "5xx 统一翻成 upstream_unstable")
+  // 5xx 不重试**同一模型**；可以降级到别的健康模型（否则宿主会重试 6 次拖 ~60s）
+  assert.equal(new Set(tried).size, tried.length, `同一模型不得重试：${tried.join(",")}`)
+  assert.ok(calls <= 3, `最多 1 次原模型 + 2 跳降级，实测 ${calls}`)
+  assert.equal(res.status, 503, "全链失败后统一翻成 upstream_unstable")
 
   let connCalls = 0
   const relayErr = createRelay({
@@ -276,14 +281,17 @@ test("relay 对上游『stream interrupted』零输出 502 重试一次", async 
   assert.match(text, /\[DONE\]/)
 })
 
-// 回归：不可重试的 5xx 只打一次，并翻译成 upstream_unstable
-test("relay 对普通 5xx 不重试并给出可读原因", async () => {
+// 回归：不可重试的 5xx 不重试同一模型（可降级），并翻译成 upstream_unstable
+test("relay 对普通 5xx 不重试同一模型并给出可读原因", async () => {
   let calls = 0
+  const tried = []
   const relay = createRelay({
     getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
     sleepImpl: async () => {},
-    fetchImpl: async () => {
+    cooldownStore: new Map(),
+    fetchImpl: async (url, init) => {
       calls += 1
+      tried.push(JSON.parse(init.body).model)
       return new Response(JSON.stringify({ error: { message: "internal error at edge", type: "api_error" } }), {
         status: 500,
         headers: { "content-type": "application/json" },
@@ -294,7 +302,8 @@ test("relay 对普通 5xx 不重试并给出可读原因", async () => {
     method: "POST",
     body: JSON.stringify({ model: "claude-haiku-5.5", messages: [] }),
   })
-  assert.equal(calls, 1)
+  assert.equal(new Set(tried).size, tried.length, `同一模型不得重试：${tried.join(",")}`)
+  assert.ok(calls <= 3, `最多 1 + 2 跳降级，实测 ${calls}`)
   assert.equal(res.status, 503)
   const body = await res.json()
   assert.equal(body.error.code, "upstream_unstable")
@@ -947,4 +956,69 @@ test("闸门 release 幂等：重复释放不会让并发超发", async () => {
     (await mk()("https://freemodel.in/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "claude-haiku-5.5", stream: true, messages: [] }) })).text()))
   assert.equal(rs.length, 6)
   assert.ok(peak <= 3, `峰值必须 <=3，实测 ${peak}`)
+})
+
+// BUG U：upgrade_required 提示硬编码了已下线的 gpt-6-luna，与 AGENTS.md 矛盾
+test("不在免费档的提示只列当前真实免费模型（不含已下线的 luna）", async () => {
+  const getAuth = async () => ({ key: "fm_upgrade_hint_unique", metadata: {} })
+  const relay = createRelay({
+    getAuth, cooldownStore: new Map(), sleepImpl: async () => {},
+    fetchImpl: async () => new Response(JSON.stringify({ error: { code: "upgrade_required", message: "paid only" } }),
+      { status: 403, headers: { "content-type": "application/json" } }),
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "gpt-7-ultra", stream: false, messages: [] }) })
+  const body = await res.text()
+  assert.ok(!/luna/i.test(body), "已下线的 gpt-6-luna 不得出现在建议里")
+  for (const m of FREE_MODELS) assert.ok(body.includes(m.id), `应列出真实免费模型 ${m.id}`)
+})
+
+// BUG W：200+error / 5xx / 重试耗尽 三条路径原先直接回错误 → 宿主重试 6 次拖 ~60s
+test("200 带未知错误体时先自动降级而不是回错误", async () => {
+  const seen = []
+  const getAuth = async () => ({ key: "fm_200err_fallback_unique", metadata: {} })
+  const relay = createRelay({
+    getAuth, cooldownStore: new Map(), sleepImpl: async () => {},
+    fetchImpl: async (url, init) => {
+      const m = JSON.parse(init.body).model
+      seen.push(m)
+      if (m === "grok-4.7") {
+        return new Response(JSON.stringify({ error: { code: "weird_business_error", message: "未知业务错误" } }),
+          { status: 200, headers: { "content-type": "application/json" } })
+      }
+      return new Response("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        { status: 200, headers: { "content-type": "text/event-stream" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "grok-4.7", stream: true, messages: [] }) })
+  const txt = await res.text()
+  assert.equal(res.status, 200)
+  assert.ok(txt.includes("[DONE]"), "降级后必须真成功，否则宿主会重试 6 次")
+  assert.ok(txt.includes("已自动改用"), "降级必须首帧告知")
+  assert.deepEqual(seen, ["grok-4.7", "claude-haiku-5.5"])
+})
+
+test("上游 5xx 重试耗尽后先降级而不是回 503", async () => {
+  const seen = []
+  const getAuth = async () => ({ key: "fm_5xx_fallback_unique", metadata: {} })
+  const relay = createRelay({
+    getAuth, cooldownStore: new Map(), sleepImpl: async () => {},
+    fetchImpl: async (url, init) => {
+      const m = JSON.parse(init.body).model
+      seen.push(m)
+      if (m === "grok-4.7") {
+        return new Response(JSON.stringify({ error: { message: "The model stream was interrupted. Please retry." } }),
+          { status: 502, headers: { "content-type": "application/json" } })
+      }
+      return new Response("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        { status: 200, headers: { "content-type": "text/event-stream" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "grok-4.7", stream: true, messages: [] }) })
+  const txt = await res.text()
+  assert.ok(txt.includes("[DONE]"), "耗尽重试后应降级成功")
+  assert.equal(seen.filter((m) => m === "grok-4.7").length, 3, "先按原策略重试 3 次")
+  assert.equal(seen.at(-1), "claude-haiku-5.5", "再降级")
 })
