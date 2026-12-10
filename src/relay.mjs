@@ -20,6 +20,7 @@ export const CODES = Object.freeze({
   upstreamError: "upstream_error",
   upstreamStalled: "upstream_stalled",
   upstreamReset: "upstream_reset",
+  upstreamBusy: "upstream_busy",
   upstreamUnstable: "upstream_unstable",
   rateLimited: "rate_limited",
   invalidRequest: "invalid_request",
@@ -232,6 +233,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
   // 所以插件内再加一道 FIFO 闸门：同时最多 maxInflight 个上游请求在飞。
   let inflight = 0
   const waiters = []
+  // 排队上限：宿主对工具调用有 55 s 硬限，排太久不如直接告诉客户端「上游繁忙，稍后重试」。
+  const QUEUE_MAX_WAIT_MS = 45_000
   async function acquire(signal) {
     if (inflight < maxInflight) {
       inflight += 1
@@ -241,6 +244,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         if (next) next()
       }
     }
+    const queuedAt = Date.now()
     await new Promise((resolve, reject) => {
       const waiter = () => {
         cleanup()
@@ -253,7 +257,17 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         if (at >= 0) waiters.splice(at, 1)
         reject(Object.assign(new Error("aborted while queued"), { name: "AbortError" }))
       }
-      const cleanup = () => signal?.removeEventListener?.("abort", onAbort)
+      const timer = setTimeout(() => {
+        cleanup()
+        const at = waiters.indexOf(waiter)
+        if (at >= 0) waiters.splice(at, 1)
+        reject(Object.assign(new Error(`waited ${Date.now() - queuedAt}ms for a slot`), { name: "QueueTimeoutError" }))
+      }, QUEUE_MAX_WAIT_MS)
+      timer?.unref?.()
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener?.("abort", onAbort)
+      }
       signal?.addEventListener?.("abort", onAbort, { once: true })
       waiters.push(waiter)
     })
@@ -342,6 +356,15 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         release = await acquire(signal)
       } catch (error) {
         if (signal?.aborted) return errorResponse(499, CODES.clientCanceled, "客户端已取消请求（还在等上游并发名额时被取消）")
+        if (String(error?.name) === "QueueTimeoutError") {
+          note(`上游并发名额排队超时：${error?.message ?? error}`)
+          return errorResponse(
+            503,
+            CODES.upstreamBusy,
+            "FreeModel 免费档只有 3 个上游并发名额，此刻都在用，排队 45 秒仍无空位；稍等几秒重试即可",
+            { retry_after: 5 },
+          )
+        }
         return errorResponse(503, CODES.upstreamUnavailable, `等待上游并发名额失败：${error?.message ?? error}`)
       }
       try {
