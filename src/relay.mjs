@@ -257,6 +257,54 @@ function busyResponse(stream, status, code, message, extra = {}) {
   return stream ? sseErrorResponse(message, code) : errorResponse(status, code, message, extra)
 }
 
+// 自动降级链：某模型容量满载时，按此顺序挑一个未熔断的健康模型代答。
+// 为什么必须降级而不是回错误（实测 2026-12-10 23:39）：magpie host 对失败响应会重试 6 次
+// （503 重试、200+SSE error 帧也判失败重试，日志 `failed: 529 after 57.894s`），
+// 每次退避 2~8 秒 → 总耗时 50~60 秒，插件毫秒级熔断也救不了。
+// 只有让请求真的成功，host 才不重试。降级并在流首帧标注，透明且用户拿到真答案。
+const FALLBACK_CHAIN = ["claude-haiku-5.5", "glm-5.3-flash", "deepseek-v4.1-flash-1017", "gpt-6.2-astra"]
+const MAX_FALLBACK = 2
+
+// 在成功 SSE 流最前面插一帧 delta，说明发生了降级（不伪造模型输出��只是系统说明）
+function prependNotice(res, notice) {
+  if (!notice || !res.body) return res
+  const encoder = new TextEncoder()
+  const frame = {
+    id: "chatcmpl-freemodel-fallback",
+    object: "chat.completion.chunk",
+    choices: [{ index: 0, delta: { role: "assistant", content: notice }, finish_reason: null }],
+  }
+  const head = encoder.encode(`data: ${JSON.stringify(frame)}\n\n`)
+  const reader = res.body.getReader()
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        controller.enqueue(head)
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          controller.enqueue(value)
+        }
+      } catch {
+        // 上游中断：原样结束
+      }
+      try {
+        controller.close()
+      } catch {
+        // 已关闭
+      }
+    },
+    cancel() {
+      try {
+        reader.cancel()
+      } catch {
+        // 已关闭
+      }
+    },
+  })
+  return new Response(stream, { status: res.status, headers: res.headers })
+}
+
 export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null, maxInflight = 3, cooldownStore = GLOBAL_COOLDOWN } = {}) {
   const note = (message, level = "warn") => {
     try {
@@ -355,12 +403,27 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       return errorResponse(400, CODES.invalidRequest, `请求体不是合法 JSON：${String(text).slice(0, 160)}`)
     }
     const rawModel = String(body?.model ?? "").trim()
-    const model = stripModelPrefix(rawModel)
+    const originalModel = stripModelPrefix(rawModel)
+    let model = originalModel
     if (!model) return errorResponse(400, CODES.invalidRequest, "请求里没有 model")
     if (rawModel !== model) {
       body.model = model
     }
     const stream = body?.stream === true
+    // 降级链累计说明：切换过模型时在成功流首帧告知用户
+    let fallbackNotice = null
+
+    // 挑一个未熔断的健康替代模型
+    const pickFallback = (exclude) => FALLBACK_CHAIN.find((m) => m !== exclude && cooldownLeft(m) === 0) ?? null
+    // 切到替代模型：改写请求体并重发（depth 限制最多 2 跳）
+    const switchTo = (alt, reason, depth) => {
+      note(`模型 ${model} 不可用（${reason}），自动降级到 ${alt}`)
+      fallbackNotice = `⚠️ 模型 ${model} 上游暂时不可用（${reason}），已自动改用 ${alt} 回答。\n\n`
+      model = alt
+      currentBody = { ...currentBody, model: alt }
+      outBody = JSON.stringify(currentBody)
+      return send(1, depth + 1)
+    }
 
     // 可变的请求体：empty_answer 重试时会把 max_tokens 抬到 256
     let currentBody = body
@@ -383,10 +446,12 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
     // 客户端会误判成「200 但没有回答」。这里识别它并重试一次，再失败就返回明确错误。
     const sleep = sleepImpl
 
-    async function send(attempt = 1) {
-      // 熔断检查：该模型刚被标记为过载，直接快速失败，不撞上游
+    async function send(attempt = 1, depth = 0) {
+      // 熔断检查：该模型刚被标记为过载 —— 优先降级到健康模型，而不是回错误
       const cooling = cooldownLeft(model)
       if (cooling > 0) {
+        const alt = depth < MAX_FALLBACK ? pickFallback(model) : null
+        if (alt) return switchTo(alt, `熔断中，剩 ${Math.ceil(cooling / 1000)}s`, depth)
         note(`模型 ${model} 熔断中（剩 ${Math.ceil(cooling / 1000)}s），快速失败`)
         return busyResponse(
           stream,
@@ -501,7 +566,10 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       const isSse = /text\/event-stream/i.test(ctype)
 
       // 真 SSE 且 2xx：原样透传（零拷贝），只加空闲看门狗；名额随 body 结束释放
-      if (isSse && res.ok) return withRelease(withIdleWatchdog(res, STREAM_IDLE_MS, model), release)
+      // 发生过降级时在最前面插一帧说明（透明告知用户实际用了哪个模型）
+      if (isSse && res.ok) {
+        return withRelease(prependNotice(withIdleWatchdog(res, STREAM_IDLE_MS, model), fallbackNotice), release)
+      }
 
       // 错误体读取限时：实测上游过载时先回 503 响应头，再挂 ~59 秒才吐错误体。
       // 成功 SSE 已在上面短路返回，这里只剩非 2xx / 200+JSON，8 秒足够，超时按过载熔断。
@@ -580,6 +648,9 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       if (modelOverloaded) {
         cooldown.set(model, Date.now() + COOLDOWN_MS)
         note(`模型 ${model} 容量满载（${res.status} ${code}），熔断 ${COOLDOWN_MS / 1000}s：${message}`)
+        // 关键：优先自动降级到健康模型。回错误会被 magpie host 重试 6 次拖到 60 秒。
+        const alt = depth < MAX_FALLBACK ? pickFallback(model) : null
+        if (alt) return switchTo(alt, `上游容量满载 ${res.status}`, depth)
         return busyResponse(
           stream,
           503,

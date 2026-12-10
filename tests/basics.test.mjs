@@ -437,34 +437,33 @@ test("relay 并发闸门限制上游同时在飞 ≤3", async () => {
 })
 
 // 回归：上游容量满载（overloaded）绝不重试，且熔断期内后续请求瞬时失败
-test("relay 对 overloaded 容量满载不重试并熔断", async () => {
-  let calls = 0
-  const body = { error: { message: "The model engine is temporarily at peak capacity. Please retry shortly.", type: "overloaded_error", code: "overloaded" } }
+test("relay 对 overloaded 自动降级到健康模型（不回错误，避免 host 重试）", async () => {
+  const seen = []
   const relay = createRelay({
     getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
     sleepImpl: async () => {},
-    fetchImpl: async () => {
-      calls += 1
-      return new Response(JSON.stringify(body), { status: 503, headers: { "content-type": "application/json" } })
+    cooldownStore: new Map(),
+    fetchImpl: async (url, init) => {
+      const m = JSON.parse(init.body).model
+      seen.push(m)
+      if (m === "grok-4.7") {
+        return new Response(
+          JSON.stringify({ error: { message: "The model engine is temporarily at peak capacity. Please retry shortly.", type: "overloaded_error", code: "overloaded" } }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        )
+      }
+      // 替代模型正常返回
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+        status: 200, headers: { "content-type": "application/json" },
+      })
     },
   })
-  const req = () => relay("https://freemodel.in/v1/chat/completions", {
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "grok-4.7", messages: [] }),
   })
-  const r1 = await req()
-  assert.equal(calls, 1, "overloaded 绝不重试：只打上游 1 次")
-  assert.equal(r1.status, 503)
-  const b1 = await r1.json()
-  assert.equal(b1.error.code, "upstream_busy")
-  assert.match(b1.error.message, /熔断/)
-  assert.match(b1.error.message, /换 claude-haiku-5.5/)
-  // 熔断期内第二次：瞬时失败，不再打上游
-  const r2 = await req()
-  assert.equal(calls, 1, "熔断期内不打上游")
-  const b2 = await r2.json()
-  assert.equal(b2.error.code, "upstream_busy")
-  assert.match(b2.error.message, /熔断中|临时熔断/)
+  assert.equal(res.status, 200, "降级后必须成功，否则 host 会重试 6 次")
+  assert.deepEqual(seen, ["grok-4.7", "claude-haiku-5.5"], "先试原模型，过载后降级到健康模型")
 })
 
 // 回归：总时长预算 —— 反复断流但每次都慢，也不能无限重试撞穿宿主硬限
@@ -559,31 +558,34 @@ test("relay 对错误体读取超时熔断模型", async () => {
   assert.match(b.error.message, /熔断/)
 })
 
-// 回归：流式过载必须回 200 + SSE error 帧（503 会触发 host 自动重试 6 次拖到 60s）
-test("relay 流式过载返回 200 SSE 错误帧而非 503", async () => {
-  let calls = 0
+// 回归：流式过载自动降级，成功流首帧标注实际使用的模型（透明，不伪造）
+test("relay 流式过载自动降级并在首帧标注", async () => {
+  const seen = []
   const relay = createRelay({
     getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
     sleepImpl: async () => {},
     cooldownStore: new Map(),
-    fetchImpl: async () => {
-      calls += 1
-      return new Response(
-        JSON.stringify({ error: { message: "The model engine is temporarily at peak capacity. Please retry shortly.", type: "overloaded_error", code: "overloaded" } }),
-        { status: 503, headers: { "content-type": "application/json" } },
-      )
+    fetchImpl: async (url, init) => {
+      const m = JSON.parse(init.body).model
+      seen.push(m)
+      if (m === "grok-4.7") {
+        return new Response(
+          JSON.stringify({ error: { message: "The model engine is temporarily at peak capacity. Please retry shortly.", type: "overloaded_error", code: "overloaded" } }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        )
+      }
+      const sse = "data: " + JSON.stringify({ choices: [{ delta: { content: "TCP 是传输控制协议" }, index: 0 }] }) + "\n\ndata: [DONE]\n\n"
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
     },
   })
   const res = await relay("https://freemodel.in/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "grok-4.7", stream: true, messages: [] }),
   })
-  assert.equal(res.status, 200, "流式过载必须 200，否则 host 会重试")
-  assert.match(String(res.headers.get("content-type")), /text\/event-stream/)
+  assert.equal(res.status, 200, "降级后必须 200，否则 host 重试 6 次")
   const txt = await res.text()
-  assert.match(txt, /^data: /, "必须是 SSE 帧")
-  const payload = JSON.parse(txt.replace(/^data: /, "").trim())
-  assert.equal(payload.error.code, "upstream_busy")
-  assert.match(payload.error.message, /熔断/)
-  assert.equal(calls, 1, "只打上游一次")
+  assert.deepEqual(seen, ["grok-4.7", "claude-haiku-5.5"])
+  assert.match(txt, /已自动改用 claude-haiku-5\.5/, "首帧必须标注降级")
+  assert.match(txt, /TCP 是传输控制协议/, "真答案必须保留")
+  assert.match(txt, /\[DONE\]/)
 })
