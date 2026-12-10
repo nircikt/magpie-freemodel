@@ -225,6 +225,38 @@ const COOLDOWN_MS = 90_000
 const RETRY_BUDGET_MS = 35_000 // 整条重试链总时长上限（宿主 55s 硬限，留余量）
 const GLOBAL_COOLDOWN = new Map() // model -> 恢复时间戳
 
+// 流式请求的「软错误」：用 200 + 一帧 SSE error 返回。
+// 原因（实测 2026-12-10 23:32）：magpie host 对 503 会自动重试（日志 `failed: 503 after 1m0.456s`
+// 中间夹着 6 条「熔断中，快速失败」），插件明明毫秒级返回，host 重试 6 次把总耗时拖到 60 秒。
+// 200 视为成功，host 不再重试，客户端立刻拿到可读错误帧。
+function sseErrorResponse(message, code) {
+  const encoder = new TextEncoder()
+  const payload = { error: { message, type: "freemodel_error", code } }
+  const stream = new ReadableStream({
+    start(controller) {
+      try {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+      } catch {
+        // 已关闭
+      }
+      try {
+        controller.close()
+      } catch {
+        // 已关闭
+      }
+    },
+  })
+  return new Response(stream, {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
+  })
+}
+
+// 统一出口：流式走 200+SSE 错误帧（避免 host 重试），非流式走状态码
+function busyResponse(stream, status, code, message, extra = {}) {
+  return stream ? sseErrorResponse(message, code) : errorResponse(status, code, message, extra)
+}
+
 export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null, maxInflight = 3, cooldownStore = GLOBAL_COOLDOWN } = {}) {
   const note = (message, level = "warn") => {
     try {
@@ -356,7 +388,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       const cooling = cooldownLeft(model)
       if (cooling > 0) {
         note(`模型 ${model} 熔断中（剩 ${Math.ceil(cooling / 1000)}s），快速失败`)
-        return errorResponse(
+        return busyResponse(
+          stream,
           503,
           CODES.upstreamBusy,
           `模型 ${model} 上游容量满载，插件已临时熔断 ${Math.ceil(cooling / 1000)} 秒；`
@@ -426,7 +459,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         if (name === "TTFBTimeout") {
           cooldown.set(model, Date.now() + COOLDOWN_MS)
           note(`模型 ${model} 等待响应头超 ${TTFB_MS / 1000}s，疑似过载，熔断 ${COOLDOWN_MS / 1000}s`)
-          return errorResponse(
+          return busyResponse(
+            stream,
             504,
             CODES.upstreamBusy,
             `模型 ${model} 上游 ${TTFB_MS / 1000} 秒没有返回响应头（站点侧过载/挂起），插件已熔断 ${COOLDOWN_MS / 1000} 秒；`
@@ -486,7 +520,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       if (bodyResult.__timeout) {
         cooldown.set(model, Date.now() + COOLDOWN_MS)
         note(`模型 ${model} 错误体读取超 ${ERROR_BODY_MS / 1000}s（${res.status}），按过载熔断`)
-        return errorResponse(
+        return busyResponse(
+          stream,
           503,
           CODES.upstreamBusy,
           `模型 ${model} 上游响应后卡住不返回错误详情（站点侧 ${res.status} 过载），插件已熔断 ${COOLDOWN_MS / 1000} 秒；`
@@ -545,7 +580,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       if (modelOverloaded) {
         cooldown.set(model, Date.now() + COOLDOWN_MS)
         note(`模型 ${model} 容量满载（${res.status} ${code}），熔断 ${COOLDOWN_MS / 1000}s：${message}`)
-        return errorResponse(
+        return busyResponse(
+          stream,
           503,
           CODES.upstreamBusy,
           `模型 ${model} 上游容量满载（站点侧 ${res.status} overloaded）——不是账号或插件问题，重试也不会更快恢复。`

@@ -558,3 +558,32 @@ test("relay 对错误体读取超时熔断模型", async () => {
   assert.equal(b.error.code, "upstream_busy")
   assert.match(b.error.message, /熔断/)
 })
+
+// 回归：流式过载必须回 200 + SSE error 帧（503 会触发 host 自动重试 6 次拖到 60s）
+test("relay 流式过载返回 200 SSE 错误帧而非 503", async () => {
+  let calls = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    fetchImpl: async () => {
+      calls += 1
+      return new Response(
+        JSON.stringify({ error: { message: "The model engine is temporarily at peak capacity. Please retry shortly.", type: "overloaded_error", code: "overloaded" } }),
+        { status: 503, headers: { "content-type": "application/json" } },
+      )
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "grok-4.7", stream: true, messages: [] }),
+  })
+  assert.equal(res.status, 200, "流式过载必须 200，否则 host 会重试")
+  assert.match(String(res.headers.get("content-type")), /text\/event-stream/)
+  const txt = await res.text()
+  assert.match(txt, /^data: /, "必须是 SSE 帧")
+  const payload = JSON.parse(txt.replace(/^data: /, "").trim())
+  assert.equal(payload.error.code, "upstream_busy")
+  assert.match(payload.error.message, /熔断/)
+  assert.equal(calls, 1, "只打上游一次")
+})
