@@ -29,6 +29,18 @@ export class FreeModelError extends Error {
 
 const DISPOSABLE_HINT = /disposable|temporary|tempmail|throwaway/i
 
+// Laravel 校验失败时也是 302（跳回表单页），所以「302 即成功」是错的：
+// 会把失败登录报成 ok，再到下游抛误导性的「会话已失效」。
+// 判定：跳去 dashboard 算成功；跳回 login/register 一律算失败。
+export function redirectMeansSuccess(status, location, formPath) {
+  const loc = String(location ?? "")
+  if (/\/dashboard/.test(loc)) return true
+  if (status !== 302 && status !== 303) return false
+  if (!loc) return false
+  if (new RegExp(formPath).test(loc)) return false
+  return true
+}
+
 export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand = Math.random } = {}) {
   const http = createHttp({ fetchImpl })
   for (const [k, v] of Object.entries(cookies ?? {})) {
@@ -51,7 +63,7 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
       headers: { Origin: ORIGIN, Referer: `${ORIGIN}/login` },
     })
     const err = /class="alert alert-error"[^>]*>([^<]+)</.exec(res.text || "")
-    if (res.status === 302 || /\/dashboard/.test(res.location || "")) {
+    if (redirectMeansSuccess(res.status, res.location, "/login")) {
       return { ok: true, cookies: http.jar.all() }
     }
     throw new FreeModelError(err ? err[1].trim() : "登录失败（密码错误或需要人机校验）", {
@@ -76,7 +88,7 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
       },
       headers: { Origin: ORIGIN, Referer: `${ORIGIN}/register` },
     })
-    if (res.status === 302 || /\/dashboard/.test(res.location || "")) {
+    if (redirectMeansSuccess(res.status, res.location, "/register")) {
       return { ok: true, cookies: http.jar.all() }
     }
     const err = /class="alert alert-error"[^>]*>([^<]+)</.exec(res.text || "")

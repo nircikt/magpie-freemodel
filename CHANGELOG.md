@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.3 — 2026-12-11（第二轮自检：复审 0.4.2 新代码 + 未审文件，再查 3 个）
+
+第一轮修了 8 个；这轮重点复审「修复本身」和上轮没读的文件，又查出 3 个。单测 34 → 37。
+
+- **I（高危，0.4.2 兜底取值错）不读 body 的响应占住并发名额 600 秒**：
+  `withRelease` 的兜底守卫是固定 600s。调用方不读 body 时名额被占 10 分钟，**3 个就把 provider 卡死**。
+  实测：一个未读 body 的响应之后，后续 3 并发峰值从 3 掉到 **2**。
+  固定调小（如 60s）也不行——会把正在正常输出的长流提前放名额，反而超发（astra 实测 94s）。
+  正解：守卫按**读取活动续期**，每读到一块就重置，只有压根没人读才在 `UNREAD_IDLE_MS=120s`
+  （与流式空闲看门狗对齐）后回收。回归测试：混合错误 16 请求峰值恒 ≤3，随后健康 6 请求峰值恰好 3、
+  耗时 121ms（6/3 槽/60ms），证明**不泄漏也不超发**。
+- **J 会话客户端超时只保护到响应头**：`createHttp.request` 拿到头就 `clearTimeout`，
+  但 body 在之后读 → 服务器「回完头再挂住 body」会让 `res.text()` **无限期挂死**（登录/签到卡住）。
+  relay 侧早已有 8s 错误体守卫，会话侧完全没有。修复：超时与 abort 监听移到 body 读完之后才解除。
+  （`raw:true` 的 chat 流不受影响——它自带 signal 与流式超时，不该被固定总时长砍断。）
+- **K 把任意 302 当登录成功**：Laravel 校验失败时也是 302（跳回表单页），
+  旧代码 `res.status === 302 || /dashboard/.test(location)` 会把失败登录报成 `ok:true`，
+  再到下游抛误导性的「会话已失效」。修复：`redirectMeansSuccess()` —— 跳 dashboard 算成功，
+  跳回 login/register 或缺 location 一律失败。login 与 register 都改。
+
+本轮另核实���误（未改）：`withRelease` 的 `done` 幂等守卫（不会重复释放）；
+`keyOf` 优先级 `auth.key > metadata.apiKey > access(仅 fm_)`；`sessionClient` 确有导出 `request`/`cookies`
+（Cookie 导入登录没断）；`authorize` 秒回、网络在 `callback`；完整 key 只落盘、工具返回打码。
 ## 0.4.2 — 2026-12-11（全面自检：8 个 bug，含 1 个高危）
 
 按 dsh-plugin-dev 契约逐条自检，查出并修复 8 处；单测 26 → 34。
@@ -259,6 +282,7 @@
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

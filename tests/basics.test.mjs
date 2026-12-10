@@ -5,11 +5,12 @@ import { deflateSync } from "node:zlib"
 
 import { decodePng } from "../src/png.mjs"
 import { solvePuzzle, humanTrail } from "../src/captcha.mjs"
-import { formToken, pickApiKey, pickReferralLink } from "../src/http.mjs"
+import { createHttp, formToken, pickApiKey, pickReferralLink } from "../src/http.mjs"
 import { telegramLink, keyOf, parseCookieString, pickEmail } from "../src/auth.mjs"
 import { modelEntry, modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
 import { buildUsage } from "../src/usage.mjs"
 import { createCheckinHook } from "../src/checkin.mjs"
+import { redirectMeansSuccess } from "../src/client.mjs"
 import { createRelay, createCatalog } from "../src/relay.mjs"
 import { createUsageReader } from "../src/usage.mjs"
 import { registerMany } from "../src/tools.mjs"
@@ -751,5 +752,81 @@ test("错误响应带 Retry-After 响应头", async () => {
   assert.equal(res.status, 429)
   assert.ok(res.headers.get("retry-after"), "429 必须带 Retry-After 头")
   assert.ok(Number(res.headers.get("retry-after")) > 0)
+})
+
+
+// BUG I（0.4.2 引入的兜底取值错）：不读 body 的响应占住名额 600 秒 → 3 个就卡死 provider。
+// 守卫必须按读取活动续期：长流不误收，没人读则按空闲回收。
+test("闸门名额收支平衡：混合错误路径后不泄漏也不超发", async () => {
+  const KEY = "fm_slot_regression_unique"
+  const getAuth = async () => ({ key: KEY, metadata: {} })
+  let live = 0, peak = 0
+  const sse = () => new Response("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n",
+    { status: 200, headers: { "content-type": "text/event-stream" } })
+  const track = async (ms, make) => { live++; peak = Math.max(peak, live); await new Promise((r) => setTimeout(r, ms)); live--; return make() }
+  const mk = (f) => createRelay({ getAuth, fetchImpl: f, sleepImpl: async () => {}, cooldownStore: new Map() })
+  const call = (r, model) => r("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model, stream: true, messages: [] }) })
+  const modes = [
+    async () => track(10, () => new Response(JSON.stringify({ error: { message: "at peak capacity", code: "overloaded" } }), { status: 503, headers: { "content-type": "application/json" } })),
+    async () => track(10, () => new Response(JSON.stringify({ error: { message: "boom" } }), { status: 500, headers: { "content-type": "application/json" } })),
+    async () => { live++; peak = Math.max(peak, live); await new Promise((r) => setTimeout(r, 10)); live--; throw new Error("ECONNRESET") },
+    async () => track(10, sse),
+  ]
+  for (let round = 0; round < 3; round++) {
+    await Promise.all(modes.map(async (m, i) => {
+      const res = await call(mk(m), i === 0 ? "grok-4.7" : "claude-haiku-5.5")
+      await res.text()
+    }))
+  }
+  assert.ok(peak <= 3, `错误路径期间峰值必须 <=3，实测 ${peak}`)
+  // 全健康 6 请求：若名额泄漏，峰值会 <3 且耗时暴涨
+  peak = 0; live = 0
+  const t0 = Date.now()
+  const rs = await Promise.all(Array.from({ length: 6 }, async () => (await call(mk(async () => track(40, sse)), "claude-haiku-5.5")).text()))
+  const el = Date.now() - t0
+  assert.equal(peak, 3, `健康阶段峰值必须恰好 3（<3 即名额泄漏），实测 ${peak}`)
+  assert.ok(el < 400, `6 请求 / 3 槽 / 40ms 应 ≈80ms，实测 ${el}ms`)
+  assert.ok(rs.every((t) => t.includes("[DONE]")))
+})
+
+// BUG J：会话客户端只保护到响应头，body 挂起会无限期卡住登录/签到
+test("会话请求超时覆盖 body 读取，不被挂起的 body 卡死", async () => {
+  const http = createHttp({
+    timeoutMs: 120,
+    // 假 fetch 必须像真实 fetch 那样把 signal 接到 body 上，否则测不出超时
+    fetchImpl: async (url, init) => {
+      const stream = new ReadableStream({
+        start(c) {
+          // 头已回，body 永不吐；signal 触发时按真实 fetch 语义 error 掉 body
+          init.signal.addEventListener("abort", () => {
+            try {
+              c.error(new Error("aborted"))
+            } catch {
+              // 已关闭
+            }
+          }, { once: true })
+        },
+      })
+      return new Response(stream, { status: 200, headers: { "content-type": "application/json" } })
+    },
+  })
+  const t0 = Date.now()
+  const r = await http.request("GET", "/dashboard/api-keys")
+  const el = Date.now() - t0
+  assert.equal(r.status, 200)
+  assert.equal(r.text, "", "body 被超时打断，返回空体而不是永久挂起")
+  assert.ok(el < 2000, `必须在超时内返回，实测 ${el}ms`)
+})
+
+
+// BUG K：Laravel 校验失败也是 302（跳回表单），「302 即成功」会把失败登录报成 ok
+test("302 判定：跳 dashboard 算成功，跳回表单一律失败", () => {
+  assert.equal(redirectMeansSuccess(302, "https://freemodel.in/dashboard", "/login"), true)
+  assert.equal(redirectMeansSuccess(302, "https://freemodel.in/login", "/login"), false, "失败登录跳回表单，不能算成功")
+  assert.equal(redirectMeansSuccess(302, "https://freemodel.in/register", "/register"), false, "失败注册同理")
+  assert.equal(redirectMeansSuccess(302, "", "/login"), false, "没有 location 不能瞎猜成功")
+  assert.equal(redirectMeansSuccess(200, "", "/login"), false, "200 停在表单页说明没登录成功")
+  assert.equal(redirectMeansSuccess(302, "https://freemodel.in/dashboard/api-keys", "/register"), true)
 })
 

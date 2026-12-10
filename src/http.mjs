@@ -80,25 +80,27 @@ export function createHttp({ fetchImpl = globalThis.fetch, jar = createJar(), ti
     let res
     try {
       res = await fetchImpl(url, { method, headers: h, body, redirect, signal: ctrl.signal })
+
+      const setCookies = typeof res.headers.getSetCookie === "function"
+        ? res.headers.getSetCookie()
+        : [res.headers.get("set-cookie")].filter(Boolean)
+      jar.absorb(setCookies)
+
+      if (raw) return { status: res.status, headers: res.headers, res }
+
+      // 超时必须在 body 读完之后才解除：只保护到响应头的话，
+      // 服务器「回完头再挂住 body」会让 res.text() 无限期挂死（登录/签到卡住）。
+      const { text, json: data } = await readBody(res)
+      return {
+        status: res.status,
+        headers: res.headers,
+        location: res.headers.get("location") || "",
+        text,
+        json: data,
+      }
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener?.("abort", onAbort)
-    }
-
-    const setCookies = typeof res.headers.getSetCookie === "function"
-      ? res.headers.getSetCookie()
-      : [res.headers.get("set-cookie")].filter(Boolean)
-    jar.absorb(setCookies)
-
-    if (raw) return { status: res.status, headers: res.headers, res }
-
-    const { text, json: data } = await readBody(res)
-    return {
-      status: res.status,
-      headers: res.headers,
-      location: res.headers.get("location") || "",
-      text,
-      json: data,
     }
   }
 

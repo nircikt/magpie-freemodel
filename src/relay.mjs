@@ -167,24 +167,37 @@ function withIdleWatchdog(res, idleMs, model) {
 }
 
 // 把一个 Response 的 body 包一层：body 读完/取消/异常时释放并发闸门名额。
-// 兜底：即使调用方不读 body，600 s 后也强制释放（防止名额泄漏把 provider 卡死）。
+// 兜底守卫按「读取活动」续期，不是固定总时长：
+//   - 固定 600s（0.4.2 前）：调用方不读 body 时名额被占 10 分钟，3 个就把 provider 卡死。
+//     实测峰值从 3 掉到 2。
+//   - 固定调小（如 60s）：会把正在正常输出的长流提前放名额 → 反而超发（astra 实测 94s）。
+// 正解：每读到一块就续期，只有「压根没人读 / 彻底不动」才在 UNREAD_IDLE_MS 后回收。
+// 取值与流式空闲看门狗一致：超过这个时间不动的流，看门狗本来也已经判死了。
+const UNREAD_IDLE_MS = 120_000
 function withRelease(res, release) {
   if (!res) {
     release()
     return res
   }
   let done = false
+  let guard = null
   const fin = () => {
     if (done) return
     done = true
+    if (guard) clearTimeout(guard)
     try {
       release()
     } catch {
       // 已释放
     }
   }
-  const guard = setTimeout(fin, 600_000)
-  guard?.unref?.()
+  const arm = () => {
+    if (done) return
+    if (guard) clearTimeout(guard)
+    guard = setTimeout(fin, UNREAD_IDLE_MS)
+    guard?.unref?.()
+  }
+  arm()
   if (!res.body || typeof ReadableStream !== "function") {
     fin()
     return res
@@ -203,6 +216,7 @@ function withRelease(res, release) {
           }
           return
         }
+        arm() // 有进展就续期，长流不会被误回收
         controller.enqueue(chunk.value)
       } catch (error) {
         fin()
