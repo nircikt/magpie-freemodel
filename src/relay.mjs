@@ -228,6 +228,14 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
     }
   }
 
+  // 模型级过载熔断：上游对某个模型回 overloaded 后，冷却期内该模型的请求直接快速失败，
+  // 不再去撞上游白等（实测 grok-4.7 满载时单次要挂 4~100 秒，重试 3 次能叠到 400 秒，
+  // 撞穿宿主 55 秒工具硬限）。快速失败让宿主立刻降级、用户立刻换模型。
+  const COOLDOWN_MS = 90_000
+  const RETRY_BUDGET_MS = 35_000 // 整条重试链总时长上限（宿主 55s 硬限，留余量）
+  const cooldown = new Map() // model -> 恢复时间戳
+  const cooldownLeft = (model) => Math.max(0, (cooldown.get(model) ?? 0) - Date.now())
+
   // 上游免费档 3 并发是硬限，超了不是返回 429，而是**直接 RST / 100 秒后 503**。
   // 宿主 maxConcurrency 只管单个 provider 的同时请求数，多 agent + 「测试模型」并发时仍会超，
   // 所以插件内再加一道 FIFO 闸门：同时最多 maxInflight 个上游请求在飞。
@@ -335,6 +343,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
     }
 
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
+    const requestStartedAt = Date.now()
 
     // 统一响应处理：重试 / 错误映射 / 透传
     // 实测坑：freemodel.in 的 glm-5.3-flash 等线路过载时返回 200 + {"error":{code:"empty_answer"}}
@@ -343,6 +352,29 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
     const sleep = sleepImpl
 
     async function send(attempt = 1) {
+      // 熔断检查：该模型刚被标记为过载，直接快速失败，不撞上游
+      const cooling = cooldownLeft(model)
+      if (cooling > 0) {
+        note(`模型 ${model} 熔断中（剩 ${Math.ceil(cooling / 1000)}s），快速失败`)
+        return errorResponse(
+          503,
+          CODES.upstreamBusy,
+          `模型 ${model} 上游容量满载，插件已临时熔断 ${Math.ceil(cooling / 1000)} 秒；`
+            + `这是站点侧过载，不是账号或插件问题。换 claude-haiku-5.5 / glm-5.3-flash / deepseek-v4.1-flash-1017 通常立刻可用`,
+          { retry_after: Math.ceil(cooling / 1000) },
+        )
+      }
+      // 总时长预算：重试链累计超时就停，绝不撞宿主 55s 硬限产生 400s 那种灾难
+      if (Date.now() - requestStartedAt > RETRY_BUDGET_MS) {
+        note(`模型 ${model} 重试累计超过 ${RETRY_BUDGET_MS / 1000}s，停止重试`)
+        return errorResponse(
+          504,
+          CODES.upstreamStalled,
+          `FreeModel 上游持续过载/无响应，重试累计已超过 ${RETRY_BUDGET_MS / 1000} 秒，已停止（避免卡住整条会话）；`
+            + `请稍后重试或换 claude-haiku-5.5 / glm-5.3-flash`,
+          { retry_after: 10 },
+        )
+      }
       // 客户端 signal + 自身超时合并；POST 一律不因连接层错误重发（双倍计费，§4）
       const timeoutSignal = typeof AbortSignal?.timeout === "function"
         ? AbortSignal.timeout(stream ? STREAM_IDLE_MS * 3 : NONSTREAM_TIMEOUT_MS)
@@ -426,8 +458,9 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       const message = String(parsed?.error?.message ?? textBody ?? "").slice(0, 400)
 
       // 上游过载空答案：200 或流式空体都算
+      // 注意：不要把 overloaded/overloaded_error 归到这里——那是容量满载，抬 max_tokens 重试没用，
+      // 由下面的 modelOverloaded 分支单独熔断处理。
       const emptyAnswer = code === "empty_answer"
-        || code === "overloaded_error"
         || /no answer|no response|no content|returned no answer/i.test(message)
       if (emptyAnswer) {
         if (attempt < 2) {
@@ -452,9 +485,33 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         )
       }
 
+      const errType = String(parsed?.error?.type ?? "")
+
+      // 【最高优先级】模型级容量满载（overloaded）——绝不重试。
+      // 实测 2026-12-10 grok-4.7 持续回 503 {"code":"overloaded","message":"...at peak capacity. Please retry shortly."}
+      // 6/6 全过载。此前误把 "Please retry" 当"可重试断流"重试 3 次，每次上游挂 4~100s，
+      // 叠加到 400s 撞穿宿主硬限。正解：熔断该模型 + 快速失败 + 建议换模型。
+      // 上游 overloading 时重试不会更快恢复，只会浪费并发名额和拖垮会话。
+      const modelOverloaded = code === "overloaded"
+        || errType === "overloaded_error"
+        || /at peak capacity|capacity|overloaded|temporarily unavailable|engine is temporarily at peak/i.test(message)
+      if (modelOverloaded) {
+        cooldown.set(model, Date.now() + COOLDOWN_MS)
+        note(`模型 ${model} 容量满载（${res.status} ${code}），熔断 ${COOLDOWN_MS / 1000}s：${message}`)
+        return errorResponse(
+          503,
+          CODES.upstreamBusy,
+          `模型 ${model} 上游容量满载（站点侧 ${res.status} overloaded）——不是账号或插件问题，重试也不会更快恢复。`
+            + `插件已临时熔断该模型 ${COOLDOWN_MS / 1000} 秒，请在模型列表换 claude-haiku-5.5 / glm-5.3-flash / deepseek-v4.1-flash-1017；`
+            + `稍后再回来用它：${message}`,
+          { retry_after: COOLDOWN_MS / 1000 },
+        )
+      }
+
       // 上游偶发断流：实测 glm-5.3-flash 约 1/6 概率在**首字节前**就回
       // 502 {"error":{"message":"The model stream was interrupted. Please retry."}}
       // 此时上游零输出、未计费，重试一次完全安全（实测重试后基本立刻成功）。
+      // 注意：上面 modelOverloaded 已拦截所有容量满的情形，这里的 "please retry" 只剩真断流。
       const upstreamSaysRetry = !isSse
         && res.status >= 500
         && /stream (was )?interrupted|please retry|try again|overloaded|temporarily (unavailable|at peak)|at peak|server (is )?busy|too busy|capacity/i.test(message)

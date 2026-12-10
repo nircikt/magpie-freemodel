@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.6 — 2026-12-10（grok-4.7 过载 400 秒灾难：熔断 + 总时长预算）
+
+- **根因**：23:00 后 grok-4.7 持续 `503 {"code":"overloaded","type":"overloaded_error","message":"The model engine is temporarily at peak capacity. Please retry shortly."}`（实测 6/6 全过载）。
+  0.3.5 把 message 里的 `Please retry` 误判成「可重试断流」，重试 3 次、每次上游挂 4~100s，
+  叠加到 **402 秒**，撞穿宿主 55s 工具硬限——这就是「成功率 2/8」里 grok 那一大半。
+- **修复 1 · 过载熔断**：`overloaded` / `overloaded_error` / `at peak capacity` **绝不重试**，
+  立刻熔断该模型 90 秒 + 快速失败，消息明确「站点侧过载，重试也不会更快恢复，换 claude-haiku-5.5 / glm-5.3-flash / deepseek-v4.1-flash-1017」。
+  熔断期内同模型后续请求**瞬时失败**（零上游请求），让宿主立刻降级、用户立刻换模型。
+- **修复 2 · 总时长预算**：整条重试链累计 **35 秒**上限（宿主 55s 留余量），超时回 `504 upstream_stalled` 停止，
+  杜绝 400 秒卡死整条会话。
+- **修复 3 · 归类纠正**：`overloaded_error` 从 `empty_answer` 分支移除（容量满≠空答案，抬 max_tokens 重试无效）。
+- 回归测试 21 → **23**：新增「overloaded 不重试且熔断」「重试链受总时长预算约束」。
 ## 0.3.5 — 2026-12-10（`The model engine is temporarily at peak` 也纳入安全重试）
 
 - 真实日志里 `grok-4.7` 成片失败于上游 `503 The model engine is temporarily at peak`（上游容量满，零输出），
@@ -174,4 +186,5 @@
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 

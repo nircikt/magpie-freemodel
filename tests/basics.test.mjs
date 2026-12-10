@@ -435,3 +435,65 @@ test("relay 并发闸门限制上游同时在飞 ≤3", async () => {
   assert.deepEqual(statuses, [200, 200, 200, 200, 200, 200])
   assert.ok(peak <= 3, `同时在飞 ${peak} 个，应 ≤3`)
 })
+
+// 回归：上游容量满载（overloaded）绝不重试，且熔断期内后续请求瞬时失败
+test("relay 对 overloaded 容量满载不重试并熔断", async () => {
+  let calls = 0
+  const body = { error: { message: "The model engine is temporarily at peak capacity. Please retry shortly.", type: "overloaded_error", code: "overloaded" } }
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      calls += 1
+      return new Response(JSON.stringify(body), { status: 503, headers: { "content-type": "application/json" } })
+    },
+  })
+  const req = () => relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "grok-4.7", messages: [] }),
+  })
+  const r1 = await req()
+  assert.equal(calls, 1, "overloaded 绝不重试：只打上游 1 次")
+  assert.equal(r1.status, 503)
+  const b1 = await r1.json()
+  assert.equal(b1.error.code, "upstream_busy")
+  assert.match(b1.error.message, /熔断/)
+  assert.match(b1.error.message, /换 claude-haiku-5.5/)
+  // 熔断期内第二次：瞬时失败，不再打上游
+  const r2 = await req()
+  assert.equal(calls, 1, "熔断期内不打上游")
+  const b2 = await r2.json()
+  assert.equal(b2.error.code, "upstream_busy")
+  assert.match(b2.error.message, /熔断中|临时熔断/)
+})
+
+// 回归：总时长预算 —— 反复断流但每次都慢，也不能无限重试撞穿宿主硬限
+test("relay 重试链受总时长预算约束", async () => {
+  let calls = 0
+  const realNow = Date.now
+  let fake = realNow()
+  Date.now = () => fake
+  try {
+    const relay = createRelay({
+      getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+      sleepImpl: async () => { fake += 20_000 }, // 每次重试假装过去 20 秒
+      fetchImpl: async () => {
+        calls += 1
+        return new Response(JSON.stringify({ error: { message: "The model stream was interrupted. Please retry.", type: "api_error" } }), {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        })
+      },
+    })
+    const res = await relay("https://freemodel.in/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.3-flash", messages: [] }),
+    })
+    assert.equal(res.status, 504, "累计超预算应回 504 停止")
+    const b = await res.json()
+    assert.equal(b.error.code, "upstream_stalled")
+    assert.ok(calls <= 3, `重试次数 ${calls} 受预算约束`)
+  } finally {
+    Date.now = realNow
+  }
+})
