@@ -6,10 +6,15 @@ import { readFileSync } from "node:fs"
 import { sessionClient } from "../src/client.mjs"
 import { solveCaptcha } from "../src/captcha.mjs"
 import { loginWithKey, loginWithPassword, keyOf } from "../src/auth.mjs"
-import { keysInfo, referralInfo, statusInfo, unlockInfo, usageInfo } from "../src/tools.mjs"
+import { maskKey, keysInfo, referralInfo, statusInfo, unlockInfo, usageInfo } from "../src/tools.mjs"
 import { modelsForProvider } from "../src/context.mjs"
+import { createRelay } from "../src/relay.mjs"
 
 const file = process.argv[2]
+if (!file) {
+  console.error("用法：node scripts/live-check.mjs <session.json>\nsession.json 需含 {email, password}")
+  process.exit(2)
+}
 const seed = JSON.parse(readFileSync(file, "utf8"))
 const email = seed.email
 const password = seed.password
@@ -31,7 +36,9 @@ const log = (...a) => console.log(...a)
 // 2) 邮箱密码登录 -> 自动读 Default API Key
 {
   const auth = await loginWithPassword({ email, password })
-  log(`[2] login: key=${keyOf(auth).slice(0, 12)}… cookies=${Object.keys(auth.metadata.cookies).length} tgVerified=${auth.metadata.tgVerified}`)
+  // 铁律 #2：日志里也不许打明文。原来是 keyOf(auth).slice(0, 12) —— 那是密钥原文前缀，
+  // 而本脚本的输出常被 agent 贴进对话。一律走 maskKey。
+  log(`[2] login: key=${maskKey(keyOf(auth))} cookies=${Object.keys(auth.metadata.cookies).length} tgVerified=${auth.metadata.tgVerified}`)
   globalThis.__auth = auth
 }
 
@@ -57,11 +64,44 @@ const log = (...a) => console.log(...a)
   log(`[8] keys: ${JSON.stringify(ks.keys?.map((k) => ({ id: k.id, name: k.name, key: k.key })))}`)
 }
 
-// 5) 反代：/v1/models 透传（真实 200）
+// 5) 反代真跑：原来这一段只打印静态兜底名单，却挂着「/v1/models 透传（真实 200）」的标题——
+// 假覆盖。AGENTS.md 把本脚本当权威复测手段，就必须真的走一遍 relay，
+// 且必须覆盖 /v1/chat/completions（最重要的那条路，原来完全没测）。
 {
   const auth = globalThis.__auth
   const models = modelsForProvider()
-  log(`[9] fallback models: ${Object.keys(models).join(", ")}`)
+  log(`[9] static fallback models: ${Object.keys(models).join(", ")}`)
+
+  const relay = createRelay({ getAuth: async () => auth })
+  const list = await relay("https://freemodel.in/v1/models", { method: "GET" })
+  const listBody = await list.text()
+  let liveIds = []
+  try {
+    liveIds = (JSON.parse(listBody)?.data ?? []).map((m) => m.id)
+  } catch {
+    // 下面按 status 判定
+  }
+  log(`[10] relay /v1/models: HTTP ${list.status} 上游模型 ${liveIds.length} 个`)
+  if (list.status !== 200 || liveIds.length === 0) throw new Error(`relay /v1/models 失败：${listBody.slice(0, 200)}`)
+
+  const pick = liveIds.find((id) => models[id]) ?? liveIds[0]
+  const chat = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: pick,
+      stream: true,
+      max_tokens: 300,
+      messages: [{ role: "user", content: "用一句话说明什么是 DNS" }],
+    }),
+  })
+  const chatBody = await chat.text()
+  const done = chatBody.includes("[DONE]")
+  const bizErr = /"error"\s*:\s*\{/.test(chatBody)
+  const hasUsage = /"usage"\s*:\s*\{[^}]*total_tokens/.test(chatBody)
+  log(`[11] relay /v1/chat/completions (${pick}): HTTP ${chat.status} [DONE]=${done} 业务错误=${bizErr} 流内usage=${hasUsage}`)
+  if (chat.status !== 200 || !done || bizErr) throw new Error(`relay chat 失败：${chatBody.slice(0, 240)}`)
+  if (!hasUsage) throw new Error("流内没有 usage —— stream_options.include_usage 注入失效（0.4.9 回归）")
 }
 
 log("ALL OK")

@@ -1146,3 +1146,56 @@ test("流式请求自动注入 stream_options.include_usage，且不覆盖调用
   // 4) 注入必须真的发出去（模型名未改写时 outBody 会复用原始 text，这里守住）
   assert.ok(JSON.stringify(seen[0]).includes("include_usage"), "注入必须体现在实际发出的请求体里")
 })
+
+// BUG AK：UA 版本号硬编码 0.2，发到 0.4.9 都没变
+test("上游 UA 带真实插件版本，不再是硬编码 0.2", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const { readFileSync } = await import("node:fs")
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+  let ua = ""
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_synthetic0123456789abcdefghij", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    fetchImpl: async (_u, init) => {
+      ua = init.headers?.["user-agent"] ?? init.headers?.get?.("user-agent") ?? ""
+      return new Response(JSON.stringify({ id: "x", choices: [{ message: { content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "glm-5.3-flash", messages: [] }),
+  })
+  await res.text()
+  assert.equal(ua, `magpie-freemodel/${pkg.version}`, "UA 必须跟随 package.json 版本")
+  assert.ok(!/\/0\.2$/.test(ua), "不得再是硬编码 0.2")
+})
+
+// BUG AJ 回归：注入的 stream_options 必须在降级与 empty_answer 重试后仍然保留
+test("降级与 empty_answer 重试都保留 stream_options.include_usage", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const bodies = []
+  let n = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_synthetic0123456789abcdefghij", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    fetchImpl: async (_u, init) => {
+      bodies.push(JSON.parse(init.body))
+      n++
+      // 第一发回 empty_answer（触发抬 max_tokens 重试），第二发正常
+      if (n === 1) return new Response(JSON.stringify({ error: { code: "empty_answer", message: "empty" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+      return new Response('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { "content-type": "text/event-stream" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "glm-5.3-flash", stream: true, max_tokens: 12, messages: [] }),
+  })
+  await res.text()
+  assert.ok(bodies.length >= 2, "应发生 empty_answer 重试")
+  for (const [i, b] of bodies.entries()) {
+    assert.deepEqual(b.stream_options, { include_usage: true }, `第 ${i + 1} 发必须仍带 include_usage`)
+  }
+})

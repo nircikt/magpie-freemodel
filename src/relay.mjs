@@ -8,6 +8,17 @@
 
 import { ORIGIN, BASE, PROVIDER, FREE_MODELS, modelsForProvider, modelEntryFromApi, stripModelPrefix } from "./context.mjs"
 import { keyOf } from "./auth.mjs"
+import { readFileSync } from "node:fs"
+
+// UA 里的版本号原来硬编码 "0.2"，一路发到 0.4.9 都没变——上游看到的客户端版本是错的，
+// 排障时会误导。改为从 package.json 读一次（读不到就退回 unknown，绝不因此让请求失败）。
+const PLUGIN_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version ?? "unknown"
+  } catch {
+    return "unknown"
+  }
+})()
 
 // 超时预算（dsh-plugin-dev §4：POST 不重试，必须真正 abort 底层 fetch）
 const NONSTREAM_TIMEOUT_MS = 300_000   // 非流式整包上限（astra 实测 40s，留足）
@@ -523,7 +534,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       authorization: `Bearer ${key}`,
       "content-type": "application/json",
       accept: stream ? "text/event-stream" : "application/json",
-      "user-agent": "magpie-freemodel/0.2",
+      "user-agent": `magpie-freemodel/${PLUGIN_VERSION}`,
     }
 
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)

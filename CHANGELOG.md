@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.10 — 2026-12-11（第九轮自检：上轮改动的新风险 + 从未审过的 live-check）
+
+这轮先回归审 0.4.9 注入 `stream_options` 引入的新风险，再审从未读过的 `scripts/live-check.mjs`。
+查出 **4 个问题**，其中 1 个违反铁律 #2、1 个是假覆盖。单测 53 → 55。
+
+- **AL（高，违反铁律 #2）live-check 日志打明文密钥前缀**：
+  第 2 步 `log(...key=${keyOf(auth).slice(0, 12)}…)` —— 那是**密钥原文前 12 字符**，
+  而 AGENTS.md 把本脚本定为权威复测手段，它的输出常被 agent 贴进对话。
+  修复：改走 `maskKey()`。（同 0.4.7 的 Z 一类，但这次在脚本里。
+  已核实 `keysInfo` 内部本来就 `maskKey`，第 8 步安全，无需改。）
+- **AN（中，假覆盖）live-check 第 5 段挂着「/v1/models 透传（真实 200）」的标题，
+  实际只打印静态兜底名单**，从未真的走 relay；而 `/v1/chat/completions`——最重要的那条路——
+  **完全没测**。AGENTS.md 让人用这个脚本「复测站点契约」，等于最重要的链路没有复测。
+  修复：新增第 10 步真跑 `relay /v1/models`（判 HTTP + 解析出的模型数），
+  第 11 步真跑 `relay /v1/chat/completions`（判 HTTP + `[DONE]` + 无业务错误 + **流内必须有 usage**，
+  最后一条同时是 0.4.9 注入的回归哨兵）。任一不满足直接抛错，不再静默通过。
+- **AK（低）上��� UA 版本号硬编码 `0.2`**：一路发到 0.4.9 都没变，上游看到的客户端版本是错的，
+  排障会误导。改为从 `package.json` 读一次（读不到退回 `unknown`，绝不因此让请求失败）。
+- **AO（低）live-check 缺参数守卫**：不给 argv[2] 时 `readFileSync(undefined)` 抛裸 TypeError。
+  改为打印用法并 exit 2。
+
+### 0.4.9 新风险的回归结论（均已加测试锁定）
+
+- 注入发生在 `currentBody = body` **之前**，所以降级（`switchTo`）与 empty_answer 抬 token 重试
+  都会保留 `stream_options` —— 新增测试断言重试的每一发都仍带 `include_usage`。
+- `empty_answer` 判定走上游业务错误码，不看流式内容有无，**不受 usage 末帧影响**。
+- `outBody` 在模型名未改写时复用 `text`，0.4.9 已同步改写 `text`，注入确实发得出去。
+
+### 实跑证据（新增覆盖段，用已存 key，不碰验证码）
+
+```
+[10] relay /v1/models: HTTP 200 上游模型 5 个
+[11] relay /v1/chat/completions (gpt-6.2-astra): HTTP 200 [DONE]=true 业务错误=false 流内usage=true
+     usage = {"prompt_tokens":14,"completion_tokens":1,"total_tokens":15}
+```
 ## 0.4.9 — 2026-12-11（第八轮自检：交付自检脚本本身 + 真实运行数据）
 
 src 已全部逐行过审，这轮转向两处**从未审过的地方**：`scripts/check.mjs` 自身，
@@ -442,6 +477,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
