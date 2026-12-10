@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.7 — 2026-12-11（第六轮自检：登录方法主体，查出 2 个密钥泄露）
+
+这轮审 auth.mjs 的登录方法主体（46–190 / 268–423，此前只读过片段），查出 2 个**密钥泄露**。单测 48 → 50。
+
+- **Y（高危）浏览器登录取不到邮箱时，完整 API key 变成账号标识**：
+  `loginWithCookies` 写的是 `access: email || key` 与 `accountId: email || key`。
+  dashboard 页面改版或没读到邮箱时，**完整 key 就成了 accountId**——
+  它会显示在 magpie 账号列表与 GUI 里，而 `magpie accounts` 的输出常被 agent 贴进对话，
+  直接违反项目铁律 #2「密钥不进对话/日志」。
+  修复：拿不到邮箱时用 `keyLabel(key)` = `fm-key-<sha256前10位>`，不可逆、不含任何原文字符。
+- **Z（中）密钥登录用 key 前 12 字符做账号标识**：`accountId: clean.slice(0, 12)`
+  等于把 `fm_live_xxxx` 这段**密钥原文**当标签显示；且 key 轮换后标识就变，
+  同一账号重复粘贴会生成重复条目。
+  修复：同样改用不可逆指纹（同一 key 稳定、不同 key 不同）。
+
+两处都保留 `key` / `metadata.apiKey` 的完整值（认证必须用），只把**身份字段**去敏。
+
+本轮另核实无误（未改）：`emailOf` 只认 `metadata.email` 或**含 @ 的** access，
+不会把 key 当邮箱返回（usage 的 user、status 的 email、checkin 的 who 三个下游都安全）；
+`loginWithCookies` 强制要求 PHPSESSID/fm_remember，且 302→login 判为会话失效；
+`pickApiKeyFromHtml` 只认 `"key":"fm_…"` 内联 JSON，不会误抓页面里的其它字符串。
+
+测试作者失误记录（产品代码无误）：新测试先后写错了 cookie 名（session vs PHPSESSID）、
+dashboard 路径（/dashboard/keys vs /dashboard/api-keys）、key 在 HTML 里的形状（裸串 vs 内联 JSON），
+三次都是 fixture 不匹配被产品校验挡下——校验本身工作正常。
 ## 0.4.6 — 2026-12-11（第五轮自检：错误翻译尾段，再查 3 个）
 
 这轮审 relay 的错误翻译尾段（此前从未逐行读过），查出 3 个。单测 45 → 48。
@@ -351,6 +376,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

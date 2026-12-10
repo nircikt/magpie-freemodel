@@ -1022,3 +1022,51 @@ test("上游 5xx 重试耗尽后先降级而不是回 503", async () => {
   assert.equal(seen.filter((m) => m === "grok-4.7").length, 3, "先按原策略重试 3 次")
   assert.equal(seen.at(-1), "claude-haiku-5.5", "再降级")
 })
+
+// BUG Y/Z：accountId / access 会进 magpie 账号列表与 GUI，绝不能含密钥原文
+test("账号标识不含密钥原文：拿不到邮箱时用不可逆指纹", async () => {
+  const { keyLabel, loginWithKey } = await import("../src/auth.mjs")
+  const KEY = "fm_live_0123456789abcdef0123456789abcdef0123456789ab"
+  const label = keyLabel(KEY)
+  assert.ok(label.startsWith("fm-key-"), "指纹标识应有 fm-key- 前缀")
+  assert.ok(!KEY.includes(label.replace("fm-key-", "")), "指纹不得是 key 的原文子串")
+  assert.equal(keyLabel(KEY), label, "同一 key 必须得到同一标识（稳定）")
+  assert.notEqual(keyLabel(KEY + "x"), label, "不同 key 必须不同标识")
+
+  // key 登录：accountId 不得含 key 的任何长片段
+  const auth = await loginWithKey({
+    key: KEY,
+    fetchImpl: async () => new Response(JSON.stringify({ data: [{ id: "glm-5.3-flash" }] }),
+      { status: 200, headers: { "content-type": "application/json" } }),
+  })
+  assert.equal(auth.accountId, label)
+  assert.ok(!auth.accountId.includes(KEY.slice(0, 12)), "accountId 不得含 key 前 12 字符")
+  assert.ok(!auth.accountId.includes(KEY.slice(-8)), "accountId 不得含 key 尾 8 字符")
+  // key 本身仍必须完整保留在 key/metadata.apiKey（认证要用）
+  assert.equal(auth.key, KEY)
+  assert.equal(auth.metadata.apiKey, KEY)
+})
+
+test("浏览器登录取不到邮箱时也不把完整 key 当账号标识", async () => {
+  const { loginWithCookies, keyLabel } = await import("../src/auth.mjs")
+  const KEY = "fm_live_cookielogin_noemail_0123456789abcdef"
+  const auth = await loginWithCookies({
+    cookies: { PHPSESSID: "testsessionvalue" },
+    fetchImpl: async (url) => {
+      const u = String(url)
+      if (u.includes("/dashboard/api-keys")) {
+        // 页面里没有邮箱，只有 key —— 这正是旧代码泄露完整 key 的情形
+        return new Response(`<html><body><script>window.keys={"key":"${KEY}"};</script></body></html>`, { status: 200, headers: { "content-type": "text/html" } })
+      }
+      if (u.includes("/api/telegram/status")) {
+        return new Response(JSON.stringify({ verified: true, tokens_allowance: 1000000 }),
+          { status: 200, headers: { "content-type": "application/json" } })
+      }
+      return new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } })
+    },
+  })
+  assert.equal(auth.accountId, keyLabel(KEY))
+  assert.ok(!auth.accountId.includes(KEY), "accountId 绝不能是完整 key")
+  assert.ok(!auth.access.includes(KEY), "access 绝不能是完整 key")
+  assert.equal(auth.key, KEY, "认证用的 key 仍要完整")
+})

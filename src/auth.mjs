@@ -5,8 +5,17 @@
 //   key      = 实际调 API 的 fm_ 密钥（loader 里取它，缺失时用 metadata.apiKey）
 //   metadata = { email, uid, apiKey, cookies, tgVerifyUrl, tgVerified, tokensAllowance, tokensUsed, plan, savedAt }
 
+import { createHash } from "node:crypto"
 import { ORIGIN, FREE_LIMITS } from "./context.mjs"
 import { sessionClient, FreeModelError } from "./client.mjs"
+
+// 账号标识绝不能含密钥material：accountId / access 会进 magpie 账号列表与 GUI，
+// 而 `magpie accounts` 的输出常被 agent 贴进对话（项目铁律 #2：密钥不进对话/日志）。
+// 拿不到邮箱时用**不可逆指纹**代替，既稳定（同一 key 同一标识）又不泄露任何原文字符。
+export function keyLabel(key) {
+  const h = createHash("sha256").update(String(key ?? "")).digest("hex").slice(0, 10)
+  return `fm-key-${h}`
+}
 
 export function keyOf(auth) {
   const direct = String(auth?.key ?? "").trim()
@@ -71,7 +80,7 @@ export async function loginWithKey({ key, fetchImpl = globalThis.fetch }) {
     key: clean,
     refresh: "",
     expires: 0,
-    accountId: clean.slice(0, 12),
+    accountId: keyLabel(clean),
     metadata: {
       apiKey: clean,
       plan: "free",
@@ -234,11 +243,11 @@ export async function loginWithCookies({ cookies, fetchImpl = globalThis.fetch }
   }
   return {
     type: "success",
-    access: email || key,
+    access: email || keyLabel(key),
     key,
     refresh: "",
     expires: 0,
-    accountId: email || key,
+    accountId: email || keyLabel(key),
     metadata: {
       ...(email ? { email } : {}),
       apiKey: key,
