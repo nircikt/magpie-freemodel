@@ -1111,3 +1111,38 @@ test("四个登录方法结构一致：oauth/auto、authorize 不触网、callba
   }
   assert.equal(touched, 0, "authorize 阶段不得发起任何网络请求（网络只在 callback）")
 })
+
+// BUG AJ：流式不索取 usage，宿主账本对每条流式请求记 in=0/out=0
+// （实测 usage.jsonl：195 条 200 里 175 条零 token；上游带 include_usage 立刻返回真实 usage）
+test("流式请求自动注入 stream_options.include_usage，且不覆盖调用方设置", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const seen = []
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_synthetic0123456789abcdefghij", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/models")) return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } })
+      seen.push(JSON.parse(init.body))
+      return new Response('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { "content-type": "text/event-stream" } })
+    },
+  })
+  const post = (b) => relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b),
+  })
+  // 1) 流式且未设置 → 注入
+  const r1 = await post({ model: "glm-5.3-flash", stream: true, messages: [] })
+  await r1.text()
+  assert.deepEqual(seen[0].stream_options, { include_usage: true }, "流式应注入 include_usage")
+  // 2) 调用方显式 false → 不覆盖
+  const r2 = await post({ model: "glm-5.3-flash", stream: true, stream_options: { include_usage: false }, messages: [] })
+  await r2.text()
+  assert.equal(seen[1].stream_options.include_usage, false, "不得覆盖调用方显式设置")
+  // 3) 非流式 → 不注入（非流式响应体本来就带 usage）
+  const r3 = await post({ model: "glm-5.3-flash", stream: false, messages: [] })
+  await r3.text()
+  assert.equal(seen[2].stream_options, undefined, "非流式不应注入 stream_options")
+  // 4) 注入必须真的发出去（模型名未改写时 outBody 会复用原始 text，这里守住）
+  assert.ok(JSON.stringify(seen[0]).includes("include_usage"), "注入必须体现在实际发出的请求体里")
+})

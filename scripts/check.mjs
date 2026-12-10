@@ -57,9 +57,13 @@ for (const [label, pattern] of [
   ["浏览器专用全局 window.", /\bwindow\./],
   ["浏览器专用全局 document.", /\bdocument\./],
   ["localStorage", /\blocalStorage\b/],
-  ["本机绝对路径 C:\\", /[A-Za-z]:\\\\Users|C:\\Users/],
+  // 0.4.9 修假通过：原 /[A-Za-z]:\\\\Users|C:\\Users/ 只认 C 盘单反斜杠或任意盘**双**反斜杠，
+  // 实测 D:\Users\ / D:/Users/ / E:\Users\ 全部漏检——而本工作区就在 D 盘。
+  ["本机绝对路径（任意盘符/两种分隔符）", /\b[A-Za-z]:[\\/]Users[\\/]/i],
   ["工作区路径", /DSH NEXT\/Harness/],
-  ["明文 fm_ 密钥", /\bfm_(live|test)_[A-Za-z0-9]{16,}/],
+  // 0.4.9 修假通过：原 /\bfm_(live|test)_[A-Za-z0-9]{16,}/ 只认 live/test 中缀且不含 _ -，
+  // 而本项目真实 key 是 fm_<hex>（无中缀）——实测**完全漏检**，铁律 #2 的门形同虚设。
+  ["明文 fm_ 密钥", /\bfm_[A-Za-z0-9_-]{20,}/],
 ]) {
   const hits = sourceFiles.filter((f) => pattern.test(readFileSync(f, "utf8")))
   assert(hits.length === 0, `源码无 ${label}`, hits.map((f) => relative(root, f)).join(", "))
@@ -67,10 +71,14 @@ for (const [label, pattern] of [
 
 // ---------- 运行时形状 ----------
 const mod = await import(pathToFileURL(join(root, "index.mjs")).href)
-const factories = Object.entries(mod).filter(([, v]) => typeof v === "function" && v.length <= 2)
-assert(factories.length <= 2, "入口只导出一个工厂（default 另有）", factories.map(([k]) => k).join(","))
+// 0.4.9：原来取「第一个 length<=2 的导出函数」当工厂，任何新增的具名 helper 都会��掉 default，
+// 后续断言就对着错误的对象跑。现在直接认 default；具名导出允许，但必须是 default 的别名，
+// 不能是另一个无关工厂（否则「单工厂」契约就破了）。
+const strayFnExports = Object.entries(mod).filter(([k, v]) => k !== "default" && typeof v === "function" && v !== mod.default)
+assert(strayFnExports.length === 0, "具名函数导出只能是 default 的别名（单工厂契约）", strayFnExports.map(([k]) => k).join(","))
+assert(typeof mod.default === "function", "default 是工厂函数")
 
-const plugin = await factories[0][1]({}, {})
+const plugin = await mod.default({}, {})
 assert(typeof plugin.config === "function", "导出 config()")
 assert(typeof plugin.auth?.loader === "function", "导出 auth.loader()")
 assert(typeof plugin.auth?.usage === "function", "导出 auth.usage()")
@@ -83,7 +91,15 @@ assert(contextSrc.includes('PROVIDER = "freemodel"') || /PROVIDER\s*=\s*"freemod
 const cfg = {}
 await plugin.config(cfg)
 const models = cfg.provider?.freemodel?.models ?? {}
-assert(Object.keys(models).length >= 5, "config() 未登录也给静态模型", `${Object.keys(models).length} 个`)
+// 0.4.9：原来硬编码 >=5，上游免费档缩水就误报失败（同 0.4.6 的陈旧名单一类）。
+// 改为与 FREE_MODELS 对齐：静态兜底必须覆盖声明的每一个免费模型。
+const { FREE_MODELS } = await import(pathToFileURL(join(root, "src", "context.mjs")).href)
+const missingStatic = FREE_MODELS.filter((m) => !models[m.id]).map((m) => m.id)
+assert(
+  Object.keys(models).length >= FREE_MODELS.length && missingStatic.length === 0,
+  "config() 未登录也给全部静态免费模型",
+  missingStatic.length ? `缺 ${missingStatic.join(",")}` : `${Object.keys(models).length} 个`,
+)
 assert(cfg.provider?.freemodel?.api === "https://freemodel.in/v1", "config api 指向 /v1", cfg.provider?.freemodel?.api)
 
 const five = ["text", "image", "audio", "video", "pdf"]

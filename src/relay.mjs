@@ -473,7 +473,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       return errorResponse(501, CODES.notImplemented, `本插件只反代 /chat/completions 与 /models，收到 ${method} ${path}`)
     }
 
-    const text = await bodyTextOf(input, init)
+    let text = await bodyTextOf(input, init)
     let body = {}
     try {
       body = text ? JSON.parse(text) : {}
@@ -488,6 +488,14 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       body.model = model
     }
     const stream = body?.stream === true
+    // 流式默认索取 usage：OpenAI 兼容上游只有在 stream_options.include_usage 时才在末帧发 usage。
+    // 不给这个参数，宿主的用量账本对每条流式请求都记 in=0/out=0
+    // （实测 usage.jsonl：195 条 200 里 175 条零 token，而带该参数上游立刻返回真实 usage）。
+    // 只在调用方没显式设置时注入，不覆盖调用方的选择。
+    if (stream && body.stream_options === undefined) {
+      body = { ...body, stream_options: { include_usage: true } }
+      text = JSON.stringify(body)
+    }
     // 降级链累计说明：切换过模型时在成功流首帧告知用户
     let fallbackNotice = null
 
