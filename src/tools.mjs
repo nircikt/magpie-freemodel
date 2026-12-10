@@ -42,9 +42,15 @@ export function storedAuth(store = readStore()) {
   return best
 }
 
-function maskKey(key) {
+export function maskKey(key) {
   const k = String(key ?? "")
-  return k ? `${k.slice(0, 10)}…${k.slice(-4)}` : ""
+  if (!k) return ""
+  // 短 key 时 head+tail 会重叠、几乎泄露全文（违反「密钥不进对话」）。
+  // 保证至少留 8 个字符不露面，露出的不超过一半。
+  const head = Math.min(10, Math.max(0, Math.floor(k.length / 2) - 4))
+  const tail = head > 0 ? Math.min(4, k.length - head - 8) : 0
+  if (head <= 0 || tail <= 0) return `${k.slice(0, 3)}…（已打码）`
+  return `${k.slice(0, head)}…${k.slice(-tail)}`
 }
 
 function hasSession(auth) {
@@ -98,7 +104,12 @@ export async function statusInfo({ fetchImpl = globalThis.fetch, store = readSto
       bot: TELEGRAM_BOT,
       ...(tg?.telegram_username ? { username: tg.telegram_username } : {}),
       verifyUrl: metaOf(auth).tgVerifyUrl ?? null,
-      note: tg?.verified ? "已解锁 1,000,000 tokens/月" : "未验证：1M 免费额度处于锁定状态",
+      note: tg?.error
+        ? `额度状态读取失败（${tg.error}）——不代表未验证，稍后重试或用 unlock 查看`
+        : tg?.verified
+          ? "已解锁 1,000,000 tokens/月"
+          : "未验证：1M 免费额度处于锁定状态",
+      ...(tg?.error ? { quotaReadFailed: true } : {}),
       ...(needsSession ? { needsSession: true, hint: NO_SESSION_HINT } : {}),
     },
     quota: allow > 0 ? { allowance: allow, used, remaining: Math.max(0, allow - used) } : null,
@@ -174,6 +185,10 @@ export async function usageInfo({ range = "7d", fetchImpl = globalThis.fetch, st
   ])
   if (tg?.code === "session_required" || usage?.code === "session_required") {
     return { ok: false, needsSession: true, error: NO_SESSION_HINT }
+  }
+  // 读取失败不能粉饰成「ok + 全 0」：那等于告诉用户「你这周没用过量」（A1 类错误吞成成功）。
+  if (usage?.error) {
+    return { ok: false, error: `读取用量失败：${usage.error}`, range, telegram: tg?.error ? { error: tg.error } : tg }
   }
 
   const series = usage?.series?.series ?? []

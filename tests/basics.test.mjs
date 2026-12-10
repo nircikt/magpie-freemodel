@@ -11,6 +11,7 @@ import { modelEntry, modelEntryFromApi, stripModelPrefix } from "../src/context.
 import { buildUsage } from "../src/usage.mjs"
 import { createCheckinHook } from "../src/checkin.mjs"
 import { redirectMeansSuccess } from "../src/client.mjs"
+import { statusInfo, usageInfo, maskKey } from "../src/tools.mjs"
 import { createRelay, createCatalog } from "../src/relay.mjs"
 import { createUsageReader } from "../src/usage.mjs"
 import { registerMany } from "../src/tools.mjs"
@@ -829,4 +830,79 @@ test("302 判定：跳 dashboard 算成功，跳回表单一律失败", () => {
   assert.equal(redirectMeansSuccess(200, "", "/login"), false, "200 停在表单页说明没登录成功")
   assert.equal(redirectMeansSuccess(302, "https://freemodel.in/dashboard/api-keys", "/register"), true)
 })
+
+
+// BUG L：IHDR 尺寸是服务端给的，直接分配内存会被一张损坏图打爆宿主
+test("PNG 拒绝超大尺寸（防 OOM）与截断像素数据", () => {
+  // 造一个 IHDR 声明 65535×65535 的 PNG 头（不需要真实像素）
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(65535, 0); ihdr.writeUInt32BE(65535, 4)
+  ihdr[8] = 8; ihdr[9] = 6; ihdr[12] = 0
+  const len = Buffer.alloc(4); len.writeUInt32BE(13, 0)
+  const chunk = Buffer.concat([len, Buffer.from("IHDR"), ihdr, Buffer.alloc(4)])
+  const huge = Buffer.concat([sig, chunk])
+  assert.throws(() => decodePng(huge), /超出解码上限/, "必须拒绝，不能尝试分配 17GB")
+
+  // 截断：真实 2×2 RGBA 图，但 IDAT 只放一半像素数据
+  const w = 2, h = 2
+  const ih2 = Buffer.alloc(13)
+  ih2.writeUInt32BE(w, 0); ih2.writeUInt32BE(h, 4); ih2[8] = 8; ih2[9] = 6
+  const l2 = Buffer.alloc(4); l2.writeUInt32BE(13, 0)
+  const raw = Buffer.alloc(h * (1 + w * 4)) // 完整长度
+  const short = deflateSync(raw.subarray(0, raw.length - 5)) // 少 5 字节
+  const l3 = Buffer.alloc(4); l3.writeUInt32BE(short.length, 0)
+  const trunc = Buffer.concat([sig, Buffer.concat([l2, Buffer.from("IHDR"), ih2, Buffer.alloc(4)]),
+    Buffer.concat([l3, Buffer.from("IDAT"), short, Buffer.alloc(4)])])
+  assert.throws(() => decodePng(trunc), /像素数据不完整/, "截断必须报错，不能静默产出黑图")
+})
+
+// BUG O：size >= 图宽时静默返回 x=0，白白消耗验证码尝试次数
+test("拼图参数不合理时明确报错而非静默 x=0", () => {
+  // 造一张 8×8 的灰度 PNG，size 给 64（远大于图宽）
+  const w = 8, h = 8
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const ih = Buffer.alloc(13)
+  ih.writeUInt32BE(w, 0); ih.writeUInt32BE(h, 4); ih[8] = 8; ih[9] = 0
+  const l = Buffer.alloc(4); l.writeUInt32BE(13, 0)
+  const raw = Buffer.alloc(h * (1 + w))
+  const z = deflateSync(raw)
+  const l2 = Buffer.alloc(4); l2.writeUInt32BE(z.length, 0)
+  const png = Buffer.concat([sig, Buffer.concat([l, Buffer.from("IHDR"), ih, Buffer.alloc(4)]),
+    Buffer.concat([l2, Buffer.from("IDAT"), z, Buffer.alloc(4)])])
+  assert.throws(() => solvePuzzle({ bgB64: png.toString("base64"), y: 0, size: 64 }), /没有可滑动区间/)
+})
+
+
+// BUG Q：status 在额度读取失败时断言「未验证」，把瞬时故障说成账号没解锁
+test("status 读取失败不说「未验证」，如实标读取失败", async () => {
+  const store = { freemodel: { key: "fm_live_abcdefghijklmnopqrstuvwxyz0123456789", metadata: { email: "a@b.com", tgVerified: true, savedAt: "2026-12-11" } } }
+  const r = await statusInfo({ store, fetchImpl: async () => { throw new Error("网络抖动") } })
+  assert.equal(r.signedIn, true)
+  assert.match(r.telegram.note, /读取失败/, "不能断言未验证")
+  assert.equal(r.telegram.quotaReadFailed, true)
+  assert.ok(!/未验证：1M/.test(r.telegram.note), "不得谎报额度锁定")
+})
+
+// BUG R：usage 双双失败仍返回 ok:true + 全 0，等于谎报「你这周没用过量」
+test("usage 读取失败返回 ok:false，不伪造全 0 统计", async () => {
+  const store = { freemodel: { key: "fm_live_abcdefghijklmnopqrstuvwxyz0123456789", metadata: { email: "a@b.com", cookies: { PHPSESSID: "s" }, savedAt: "2026-12-11" } } }
+  const r = await usageInfo({ store, fetchImpl: async () => { throw new Error("站点 500") } })
+  assert.equal(r.ok, false, "读取失败必须 ok:false")
+  assert.match(r.error, /读取用量失败/)
+  assert.equal(r.totals, undefined, "不能给出全 0 的假统计")
+})
+
+// BUG P：短 key 时 head+tail 重叠会几乎泄露全文
+test("打码对短 key 也不泄露全文", () => {
+  const short = "fm_live_abcd"        // 12 字符
+  const masked = maskKey(short)
+  assert.ok(!masked.includes("abcd"), `短 key 尾部不得露面：${masked}`)
+  assert.ok(masked.length < short.length + 6)
+  const long = "fm_live_" + "a".repeat(32)
+  const m2 = maskKey(long)
+  assert.ok(m2.includes("…"), "长 key 正常打码")
+  assert.ok(!m2.includes("a".repeat(20)), "长 key 中段不得泄露")
+})
+
 

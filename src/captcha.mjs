@@ -52,6 +52,11 @@ export function solvePuzzle({ bgB64, y, size }) {
   const band = luminanceBand(bg, y, size)
   const grad = columnGradient(band)
   const maxX = bg.width - size
+  // size >= 图宽时循环一次都不跑，会静默返回 x=0 去撞验证、白白消耗尝试次数
+  // （站点错 10 次锁 5 分钟）。宁可明确报错。
+  if (maxX <= 1) {
+    throw new Error(`拼图参数不合理：图宽 ${bg.width}，块尺寸 ${size}，没有可滑动区间（站点响应异常）`)
+  }
 
   let bestScore = -Infinity
   let bestX = 0

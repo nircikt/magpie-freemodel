@@ -55,8 +55,22 @@ export function decodePng(buffer) {
   const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[colorType]
   if (!channels) throw new Error(`不支持 color type ${colorType}`)
 
+  // IHDR 的尺寸是**服务端给的**，不能直接拿来分配内存：
+  // 65535×65535 的 RGBA 就是 17 GB，一张损坏/恶意的图就能打爆宿主。
+  // 验证码图实际只有几百像素，4096 见方（67 MB）已是极宽松的上限。
+  const MAX_SIDE = 4096
+  if (width > MAX_SIDE || height > MAX_SIDE) {
+    throw new Error(`PNG 尺寸 ${width}×${height} 超出解码上限 ${MAX_SIDE}（疑似损坏或非验证码图）`)
+  }
+
   const raw = inflateSync(Buffer.concat(idat))
   const stride = width * channels
+  // 截断校验：少了数据时 raw[rp+i] 会是 undefined，Uint8Array 把它静默变 0 →
+  // 产出黑图而不是报错，拼图会算错 x 白白消耗尝试次数（站点错 10 次锁 5 分钟）。
+  const need = height * (1 + stride)
+  if (raw.length < need) {
+    throw new Error(`PNG 像素数据不完整：需要 ${need} 字节，实际 ${raw.length}（图被截断）`)
+  }
   const out = new Uint8Array(width * height * 4)
   const prev = new Uint8Array(stride)
   const line = new Uint8Array(stride)
