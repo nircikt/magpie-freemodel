@@ -7,8 +7,9 @@ import { decodePng } from "../src/png.mjs"
 import { solvePuzzle, humanTrail } from "../src/captcha.mjs"
 import { formToken, pickApiKey, pickReferralLink } from "../src/http.mjs"
 import { telegramLink, keyOf, parseCookieString, pickEmail } from "../src/auth.mjs"
-import { modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
+import { modelEntry, modelEntryFromApi, stripModelPrefix } from "../src/context.mjs"
 import { buildUsage } from "../src/usage.mjs"
+import { createCheckinHook } from "../src/checkin.mjs"
 import { createRelay, createCatalog } from "../src/relay.mjs"
 import { createUsageReader } from "../src/usage.mjs"
 import { registerMany } from "../src/tools.mjs"
@@ -120,7 +121,7 @@ test("模型条目映射与前缀剥离", () => {
   assert.equal(entry.id, "gpt-6-luna")
   assert.equal(entry.tool_call, true)
   assert.equal(entry.attachment, true)
-  assert.equal(entry.limit.context, 1000000)
+  assert.equal(entry.limit.context, 128000) // 免费档 maxPromptTokens 硬限，见 0.4.2
   assert.equal(stripModelPrefix("freemodel/gpt-6-luna"), "gpt-6-luna")
   assert.equal(stripModelPrefix("gpt-6-luna"), "gpt-6-luna")
 })
@@ -530,14 +531,15 @@ test("relay 对 TTFB 超时熔断模型并快速失败", async () => {
 })
 
 // 回归：上游回了响应头但错误体卡住 —— 8s 内熔断，不重试
-test("relay 对错误体读取超时熔断模型", async () => {
-  let calls = 0
+test("relay 错误体读取超时：降级链走完后才回错误", async () => {
+  const seen = []
   const relay = createRelay({
     getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
     sleepImpl: async () => {},
     cooldownStore: new Map(),
-    fetchImpl: async () => {
-      calls += 1
+    gateStore: () => async () => () => {},
+    fetchImpl: async (url, init) => {
+      seen.push(JSON.parse(init.body).model)
       return new Response(
         new ReadableStream({
           start(c) { /* 永不吐数据、永不关闭：模拟错误体挂起 */ },
@@ -546,12 +548,12 @@ test("relay 对错误体读取超时熔断模型", async () => {
       )
     },
   })
-  // 用 8s 真实超时；为避免测试太慢，验证结果正确性即可
   const res = await relay("https://freemodel.in/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: "grok-4.7", messages: [] }),
   })
-  assert.equal(calls, 1, "错误体超时不重试")
+  // 0.4.2：超时也走降级（最多 2 跳），全挂才回错误
+  assert.deepEqual(seen, ["grok-4.7", "claude-haiku-5.5", "glm-5.3-flash"], "超时沿降级链前进，不在同一模型上重试")
   assert.equal(res.status, 503)
   const b = await res.json()
   assert.equal(b.error.code, "upstream_busy")
@@ -589,3 +591,165 @@ test("relay 流式过载自动降级并在首帧标注", async () => {
   assert.match(txt, /TCP 是传输控制协议/, "真答案必须保留")
   assert.match(txt, /\[DONE\]/)
 })
+
+// ===== 2026-12-11 全面自检发现的 bug 回归 =====
+
+// BUG A（高危）：闸门放闭包内时，生产形态（loader 每请求新建 relay）峰值并发 6，突破免费档 3 硬限。
+// 这条测试**故意复现生产形态**：每次请求都 createRelay 一个新实例，闸门必须仍跨实例生效。
+test("并发闸门跨 relay 实例生效（生产形态：每请求新建）", async () => {
+  let live = 0, peak = 0
+  const fetchImpl = async () => {
+    live += 1; peak = Math.max(peak, live)
+    await new Promise((r) => setTimeout(r, 60))
+    live -= 1
+    return new Response("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n",
+      { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  const getAuth = async () => ({ key: "fm_gate_probe_unique", metadata: {} })
+  const one = () => createRelay({ getAuth, fetchImpl, sleepImpl: async () => {} })("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "claude-haiku-5.5", stream: true, messages: [] }),
+  }).then((r) => r.text())
+  await Promise.all(Array.from({ length: 6 }, one))
+  assert.ok(peak <= 3, `上游峰值并发必须 <=3（免费档硬限），实测 ${peak}`)
+})
+
+// BUG B：静态兜底给纯文本模型写 image:true，catalog 失败时会往 glm 发图
+test("静态兜底模型能力按实测区分：glm 纯文本，其余带视觉", () => {
+  const glm = modelEntry({ id: "glm-5.3-flash", name: "GLM", vision: false })
+  assert.equal(glm.capabilities.input.image, false, "glm 实测 input_modalities 只有 text")
+  assert.equal(glm.attachment, false)
+  assert.deepEqual(glm.modalities.input, ["text"])
+  const claude = modelEntry({ id: "claude-haiku-5.5", name: "C", vision: true })
+  assert.equal(claude.capabilities.input.image, true)
+  assert.equal(claude.capabilities.input.audio, false, "五类布尔必须写全")
+  assert.equal(claude.capabilities.output.pdf, false)
+})
+
+// BUG C：声明 1M context 会让 agent 不压缩到免费档 128K 硬限以内 → 上游拒长输入
+test("context 上限受免费档 128K 硬限约束，0/缺失不凭印象填", () => {
+  assert.equal(modelEntryFromApi({ id: "x", context_window: 1000000 }).limit.context, 128000)
+  assert.equal(modelEntryFromApi({ id: "x", context_window: 0 }).limit.context, 128000, "上游报 0=未知，用硬限兜底")
+  assert.equal(modelEntryFromApi({ id: "x" }).limit.context, 128000)
+  assert.equal(modelEntryFromApi({ id: "x", context_window: 50000 }).limit.context, 50000, "小于硬限时原样上报")
+})
+
+// BUG D：非流式降级也必须告知用户换了模型
+test("非流式降级把说明并入正文", async () => {
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    gateStore: () => async () => () => {},
+    fetchImpl: async (url, init) => {
+      const m = JSON.parse(init.body).model
+      if (m === "grok-4.7") {
+        return new Response(JSON.stringify({ error: { message: "at peak capacity", type: "overloaded_error", code: "overloaded" } }),
+          { status: 503, headers: { "content-type": "application/json" } })
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "真答案" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "grok-4.7", messages: [] }),
+  })
+  assert.equal(res.status, 200)
+  const b = await res.json()
+  assert.match(b.choices[0].message.content, /已自动改用 claude-haiku-5\.5/)
+  assert.match(b.choices[0].message.content, /真答案/, "真答案必须保留")
+})
+
+// BUG E：TTFB 超时也要降级，不能回错误让 host 重试 6 次
+test("TTFB 超时自动降级而非回错误", async () => {
+  const seen = []
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    gateStore: () => async () => () => {},
+    fetchImpl: async (url, init) => {
+      const m = JSON.parse(init.body).model
+      seen.push(m)
+      if (m === "grok-4.7") {
+        const e = new Error("等待上游响应头超过 25s")
+        e.name = "TTFBTimeout"
+        throw e
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "grok-4.7", messages: [] }),
+  })
+  assert.equal(res.status, 200)
+  assert.deepEqual(seen, ["grok-4.7", "claude-haiku-5.5"])
+})
+
+// BUG F：降级流中途异常绝不静默 close（A1：错误吞成正常结束）
+test("降级流中途异常给出可读错误帧而非静默结束", async () => {
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    gateStore: () => async () => () => {},
+    fetchImpl: async (url, init) => {
+      const m = JSON.parse(init.body).model
+      if (m === "grok-4.7") {
+        return new Response(JSON.stringify({ error: { message: "at peak capacity", code: "overloaded" } }),
+          { status: 503, headers: { "content-type": "application/json" } })
+      }
+      // 吐一帧后抛错，模拟中途 RST。
+      // 必须用 pull：start 里 enqueue 后同步 error() 会按规范丢弃队列，测不到「已收到内容」
+      let n = 0
+      const stream = new ReadableStream({
+        pull(c) {
+          n += 1
+          if (n === 1) {
+            c.enqueue(new TextEncoder().encode("data: {\"choices\":[{\"delta\":{\"content\":\"半句\"}}]}\n\n"))
+            return
+          }
+          c.error(new Error("ECONNRESET mid-stream"))
+        },
+      })
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "grok-4.7", stream: true, messages: [] }),
+  })
+  const txt = await res.text()
+  assert.match(txt, /已自动改用/, "降级说明在")
+  assert.match(txt, /半句/, "已收到内容保留")
+  assert.match(txt, /"error"/, "必须有可读错误帧，不能静默结束")
+})
+
+
+// BUG G：瞬时读取登录态失败不得标 expired（会打死有效账号）
+test("checkin 读取登录态异常标 kept 而非 expired", async () => {
+  const hook = createCheckinHook({ fetchImpl: async () => new Response("{}") })
+  const r = await hook(async () => { throw new Error("IPC 抖动") })
+  assert.equal(r.signIn, "kept", "瞬时故障必须 kept，只有终局码才 expired")
+  assert.equal(r.outcome, "failed")
+})
+
+// BUG H：Retry-After 必须是响应头，不能只在 body
+test("错误响应带 Retry-After 响应头", async () => {
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    gateStore: () => async () => () => {},
+    fetchImpl: async () => new Response(
+      JSON.stringify({ error: { message: "rate limit exceeded", code: "rate_limit" } }),
+      { status: 429, headers: { "content-type": "application/json" } },
+    ),
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "claude-haiku-5.5", messages: [] }),
+  })
+  assert.equal(res.status, 429)
+  assert.ok(res.headers.get("retry-after"), "429 必须带 Retry-After 头")
+  assert.ok(Number(res.headers.get("retry-after")) > 0)
+})
+

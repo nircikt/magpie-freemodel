@@ -37,7 +37,13 @@ function jsonResponse(status, payload, headers = {}) {
 }
 
 export function errorResponse(status, code, message, extra = {}) {
-  return jsonResponse(status, { error: { message, type: "freemodel_error", code, ...extra } })
+  // Retry-After 必须是**响应头**，不能只塞 body：宿主按头排退避，
+  // 缺头时它走自己的指数退避（实测正是 6 次重试拖到 60 秒的土壤）。
+  const headers = {}
+  const ra = Number(extra?.retry_after)
+  if (Number.isFinite(ra) && ra > 0) headers["retry-after"] = String(Math.ceil(ra))
+  else if (status === 429 || status === 503) headers["retry-after"] = "5"
+  return jsonResponse(status, { error: { message, type: "freemodel_error", code, ...extra } }, headers)
 }
 
 function modelsResponse(models) {
@@ -274,24 +280,43 @@ function prependNotice(res, notice) {
     object: "chat.completion.chunk",
     choices: [{ index: 0, delta: { role: "assistant", content: notice }, finish_reason: null }],
   }
-  const head = encoder.encode(`data: ${JSON.stringify(frame)}\n\n`)
   const reader = res.body.getReader()
+  let headSent = false
   const stream = new ReadableStream({
-    async start(controller) {
-      try {
-        controller.enqueue(head)
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          controller.enqueue(value)
-        }
-      } catch {
-        // 上游中断：原样结束
+    // 用 pull 而不是 start：start 里 while 读完整个上游流会忽略消费者速度、
+    // 把整段回答驻留内存，破坏零拷贝透传。pull 按下游需求逐块取，保持背压。
+    async pull(controller) {
+      if (!headSent) {
+        headSent = true
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`))
+        return
       }
       try {
-        controller.close()
-      } catch {
-        // 已关闭
+        const { done, value } = await reader.read()
+        if (done) {
+          controller.close()
+          return
+        }
+        controller.enqueue(value)
+      } catch (error) {
+        // 绝不静默 close（那会把中断吞成「正常结束」= A1 灾难）：给一帧可读错误再收尾
+        try {
+          const payload = {
+            error: {
+              message: `降级后的回答中途被上游中断：${error?.message ?? error}。已收到的内容有效，重新发送可重试。`,
+              type: "freemodel_error",
+              code: CODES.upstreamReset,
+            },
+          }
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+        } catch {
+          // 队列已关闭
+        }
+        try {
+          controller.close()
+        } catch {
+          // 已关闭
+        }
       }
     },
     cancel() {
@@ -305,32 +330,42 @@ function prependNotice(res, notice) {
   return new Response(stream, { status: res.status, headers: res.headers })
 }
 
-export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null, maxInflight = 3, cooldownStore = GLOBAL_COOLDOWN } = {}) {
-  const note = (message, level = "warn") => {
-    try {
-      onEvent?.(message, level)
-    } catch {
-      // 日志通道异常不影响转发
+// 非流式降级也要告知：把说明并入正文，否则用户不知道换了模型
+function noticeInJson(textBody, notice) {
+  if (!notice) return textBody
+  try {
+    const parsed = JSON.parse(textBody)
+    const choice = parsed?.choices?.[0]
+    if (typeof choice?.message?.content === "string") {
+      choice.message.content = `${notice}${choice.message.content}`
+      return JSON.stringify(parsed)
     }
+  } catch {
+    // 不是 JSON 就原样返回
   }
-  const cooldown = cooldownStore
-  const cooldownLeft = (model) => Math.max(0, (cooldown.get(model) ?? 0) - Date.now())
+  return textBody
+}
 
-  // 上游免费档 3 并发是硬限，超了不是返回 429，而是**直接 RST / 100 秒后 503**。
-  // 宿主 maxConcurrency 只管单个 provider 的同时请求数，多 agent + 「测试模型」并发时仍会超，
-  // 所以插件内再加一道 FIFO 闸门：同时最多 maxInflight 个上游请求在飞。
+// 上游并发闸门：**必须放模块级**。
+// 实测 2026-12-11：index.mjs 的 loader() 每次请求都 createRelay 一个新实例，
+// 闸门放闭包内时「每请求新建 relay」峰值并发 = 6（突破免费档 3 硬限），
+// 共用实例才 = 3。放闭包内等于没有闸门 —— 这是 ECONNRESET 风暴的成因之一。
+// 按账号 key 隔离（免费档 3 并发是「每账号」硬限，多账号各自 3）。
+const GATES = new Map() // accountKey -> { inflight, waiters, acquire }
+const QUEUE_MAX_WAIT_MS = 45_000 // 宿主工具 55s 硬限，排太久不如直接告诉客户端稍后重试
+
+function makeGate(maxInflight) {
   let inflight = 0
   const waiters = []
-  // 排队上限：宿主对工具调用有 55 s 硬限，排太久不如直接告诉客户端「上游繁忙，稍后重试」。
-  const QUEUE_MAX_WAIT_MS = 45_000
+  const release = () => {
+    inflight -= 1
+    const next = waiters.shift()
+    if (next) next()
+  }
   async function acquire(signal) {
     if (inflight < maxInflight) {
       inflight += 1
-      return () => {
-        inflight -= 1
-        const next = waiters.shift()
-        if (next) next()
-      }
+      return release
     }
     const queuedAt = Date.now()
     await new Promise((resolve, reject) => {
@@ -359,12 +394,30 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       signal?.addEventListener?.("abort", onAbort, { once: true })
       waiters.push(waiter)
     })
-    return () => {
-      inflight -= 1
-      const next = waiters.shift()
-      if (next) next()
+    return release
+  }
+  return acquire
+}
+
+function gateFor(accountKey, maxInflight) {
+  const existing = GATES.get(accountKey)
+  if (existing) return existing
+  const acquire = makeGate(maxInflight)
+  GATES.set(accountKey, acquire)
+  return acquire
+}
+
+export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null, maxInflight = 3, cooldownStore = GLOBAL_COOLDOWN, gateStore = null } = {}) {
+  const note = (message, level = "warn") => {
+    try {
+      onEvent?.(message, level)
+    } catch {
+      // 日志通道异常不影响转发
     }
   }
+  const cooldown = cooldownStore
+  const cooldownLeft = (model) => Math.max(0, (cooldown.get(model) ?? 0) - Date.now())
+
   return async function relayFetch(input, init = {}) {
     let auth = null
     try {
@@ -491,6 +544,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         : (signal ?? ttfb.signal)
       let res
       let release = null
+      // 闸门按账号 key 取（模块级，跨请求生效）；gateStore 供测试隔离
+      const acquire = gateStore ? gateStore(maxInflight) : gateFor(key, maxInflight)
       try {
         release = await acquire(signal)
       } catch (error) {
@@ -524,6 +579,9 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         if (name === "TTFBTimeout") {
           cooldown.set(model, Date.now() + COOLDOWN_MS)
           note(`模型 ${model} 等待响应头超 ${TTFB_MS / 1000}s，疑似过载，熔断 ${COOLDOWN_MS / 1000}s`)
+          // 与 overload 一致：先降级，别回错误（回错误 host 会重试 6 次拖到 60 秒）
+          const alt = depth < MAX_FALLBACK ? pickFallback(model) : null
+          if (alt) return switchTo(alt, `${TTFB_MS / 1000}s 未返回响应头`, depth)
           return busyResponse(
             stream,
             504,
@@ -588,6 +646,8 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       if (bodyResult.__timeout) {
         cooldown.set(model, Date.now() + COOLDOWN_MS)
         note(`模型 ${model} 错误体读取超 ${ERROR_BODY_MS / 1000}s（${res.status}），按过载熔断`)
+        const alt = depth < MAX_FALLBACK ? pickFallback(model) : null
+        if (alt) return switchTo(alt, `响应后卡住不返回详情（${res.status}）`, depth)
         return busyResponse(
           stream,
           503,
@@ -701,7 +761,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       }
 
       if (res.ok) {
-        return new Response(textBody, {
+        return new Response(noticeInJson(textBody, fallbackNotice), {
           status: 200,
           headers: { "content-type": ctype || "application/json; charset=utf-8" },
         })

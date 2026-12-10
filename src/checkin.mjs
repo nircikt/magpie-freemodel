@@ -15,7 +15,9 @@ export function createCheckinHook({ fetchImpl = globalThis.fetch } = {}) {
     try {
       auth = await getAuth()
     } catch (error) {
-      return { outcome: "failed", message: `读取 FreeModel 登录态失败：${error?.message ?? error}`, signIn: "expired" }
+      // 瞬时读取失败（IPC/文件抖动）≠ 账号坏：标 kept 让宿主下次重试。
+      // 标 expired 会把一个有效账号直接打死（dsh-plugin-dev §3：只有终局码才 expired）。
+      return { outcome: "failed", message: `读取 FreeModel 登录态失败：${error?.message ?? error}`, signIn: "kept" }
     }
     if (!keyOf(auth)) {
       return { outcome: "failed", message: "FreeModel 未登录", signIn: "expired" }

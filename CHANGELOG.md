@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.2 — 2026-12-11（全面自检：8 个 bug，含 1 个高危）
+
+按 dsh-plugin-dev 契约逐条自检，查出并修复 8 处；单测 26 → 34。
+
+- **A（高危）并发闸门在生产里一直失效**：`createRelay` 在 `loader()` 内调用，宿主每请求重建实例，
+  而闸门 `let inflight` 在闭包内 → 每请求归零。**实测证据**：复现生产形态（每请求新建 relay）
+  上游峰值并发 **6**，突破免费档 3 硬限；共用实例才 3。这是最初 ECONNRESET 风暴的成因之一。
+  修复：闸门提到模块级 `GATES`，按账号 key 隔离（3 并发是「每账号」硬限）。
+- **B 静态兜底模型能力表撒谎**：给全部 5 个模型写 `image:true`，但实测 `/v1/models` 里
+  `glm-5.3-flash` 的 caps 无 vision、`input_modalities` 只有 `text`。catalog 失败时宿主会往纯文本模型发图。
+  修复：`FREE_MODELS` 带 `vision` 字段，按实测区分。
+- **C `limit.context` 凭印象填 1M**：免费档 `maxPromptTokens=128K` 是硬限，声明 1M 会让 agent
+  迟迟不压缩 → 上游拒长输入；且 gpt-6.2-astra / grok-4.7 上游报 `context_window=0`（未知），
+  旧代码 `|| 1_000_000` 属猜测。修复：`contextOf()` 取 `min(上游值, 128K)`，0/缺失用硬限兜底。
+- **D 非流式降级不告知**：`fallbackNotice` 只用在 SSE 路径，非流式成功返回原 body，用户不知道换了模型。
+  修复：`noticeInJson()` 把说明并入正文。
+- **E 两条超时路径仍回错误**：TTFB 超时 / 错误体超时走 `busyResponse` → 宿主重试 6 次拖到 60 秒，
+  与 overload 路径不一致。修复：两条也走自动降级。
+- **F `prependNotice` 无背压 + 静默吞错**：在 `start()` 里 while 读完整个上游流并 enqueue，
+  忽略消费者速度、整段回答驻留内存（破坏零拷贝）；`catch {}` 后直接 close 会把中断吞成「正常结束」（A1 类）。
+  修复：改 `pull()` 保持背压；异常给一帧可读 `upstream_reset` 再收尾。
+- **G checkin 瞬时故障打死账号**：读取登录态抛异常就标 `signIn:"expired"`。
+  修复：改 `kept`（契约：只有终局码才 expired）。
+- **H `Retry-After` 只在 body 不在头**：宿主按头排退避，缺头就走自己的指数退避。
+  修复：`errorResponse` 有 `retry_after` 就发头，429/503 兜底 5 秒。
+
+另核实无误（未改）：`authorize` 秒回、网络在 `callback`；完整 key 只落盘、工具返回一律打码；
+`usage` 厂商没报 used 就省略不填 0；反代只放行两个端点；`type:"success"` 无 spread 覆盖风险。
+
+已知取舍（非 bug）：粘贴 Key 走 `type:"oauth"` 而非 `type:"api"`，因为它要校验 Key 并写 metadata；
+代价是密钥卡片没有「移除」入口。改形状需先实测宿主调度，不在本轮动。
 ## 0.4.1 — 2026-12-10（自动降级：真正解决 60 秒，成功率回到 100%）
 
 - **最终定位**：0.4.0 改 200+SSE error 帧后 host 仍重试——日志 `failed: 529 after 57.894s`，
@@ -228,6 +259,7 @@
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
