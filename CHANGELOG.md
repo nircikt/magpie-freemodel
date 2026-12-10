@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.7 — 2026-12-10（熔断状态跨请求生效）
+
+- 0.3.6 的熔断 Map 放在 `createRelay` 闭包内，网关每次请求重建实例 → 状态不跨请求，实测 grok 三次仍各挂 40s。
+- 修复：熔断状态提到 **ES module 级** `GLOBAL_COOLDOWN`（单实例），并保留 `cooldownStore` 参数供测试隔离。
+  这样第一次过载熔断后，后续同模型请求瞬时失败（毫秒级），不再重复撞上游。
 ## 0.3.6 — 2026-12-10（grok-4.7 过载 400 秒灾难：熔断 + 总时长预算）
 
 - **根因**：23:00 后 grok-4.7 持续 `503 {"code":"overloaded","type":"overloaded_error","message":"The model engine is temporarily at peak capacity. Please retry shortly."}`（实测 6/6 全过载）。
@@ -186,5 +191,6 @@
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 

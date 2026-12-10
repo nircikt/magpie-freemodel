@@ -219,7 +219,13 @@ function withRelease(res, release) {
   return new Response(stream, { status: res.status, headers: res.headers })
 }
 
-export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null, maxInflight = 3 } = {}) {
+// 模型级过载熔断：ES module 单实例，状态放模块级才能跨请求共享
+// （网关每次请求可能重建 relay 闭包，放闭包内的 Map 形同虚设——实测 0.3.6 三次 grok 仍各挂 40s）。
+const COOLDOWN_MS = 90_000
+const RETRY_BUDGET_MS = 35_000 // 整条重试链总时长上限（宿主 55s 硬限，留余量）
+const GLOBAL_COOLDOWN = new Map() // model -> 恢复时间戳
+
+export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null, maxInflight = 3, cooldownStore = GLOBAL_COOLDOWN } = {}) {
   const note = (message, level = "warn") => {
     try {
       onEvent?.(message, level)
@@ -227,13 +233,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       // 日志通道异常不影响转发
     }
   }
-
-  // 模型级过载熔断：上游对某个模型回 overloaded 后，冷却期内该模型的请求直接快速失败，
-  // 不再去撞上游白等（实测 grok-4.7 满载时单次要挂 4~100 秒，重试 3 次能叠到 400 秒，
-  // 撞穿宿主 55 秒工具硬限）。快速失败让宿主立刻降级、用户立刻换模型。
-  const COOLDOWN_MS = 90_000
-  const RETRY_BUDGET_MS = 35_000 // 整条重试链总时长上限（宿主 55s 硬限，留余量）
-  const cooldown = new Map() // model -> 恢复时间戳
+  const cooldown = cooldownStore
   const cooldownLeft = (model) => Math.max(0, (cooldown.get(model) ?? 0) - Date.now())
 
   // 上游免费档 3 并发是硬限，超了不是返回 429，而是**直接 RST / 100 秒后 503**。
