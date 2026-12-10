@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.3 — 2026-12-10（对症 2/8 成功率：建连 RST、并发超限、断流可读化）
+
+用 `~/.config/magpie/usage.jsonl` 里近 6 小时的真实调用记录定位（35 条 freemodel 调用：200×25 / 502×3 / 503×7）：
+
+- **22:01 glm 502×3**：上游「stream interrupted」，0.3.2 已加安全重试。
+- **22:15–22:16 ECONNRESET×6（跨 4 个模型，集中在 40 秒窗口）**：站点在建连/派发阶段直接 RST。
+  插件此前把连接层异常原样抛给宿主，用户只看到 2/8 成功率。
+  → 现在**建连 RST 安全重试**：`ECONNRESET / ECONNREFUSED / EPIPE / socket closed / hang up` 最多试 3 次（0.6 s、1.8 s 退避）。
+  这是零输出阶段（上游未收到完整请求、未计费），重发不会双倍扣额度。全失败才回 `503 upstream_reset` + `retry_after: 5`，并说明是站点窗口性断连。
+- **并发超限才是根因**：免费档 3 并发是硬限，超出时站点不给 429，而是 RST 或**拖到 100 秒后回 503**
+  （实测 6 路并发：grok-4.7 两轮都在 ~100 s 挂掉；单发同一模型 3/3 全成功、9–14 s）。
+  → 插件内新增 **FIFO 并发闸门**（同时在飞 ≤3，随 body 结束/取消释放，600 s 兜底防泄漏），
+  宿主多 agent 或「测试模型」并打时排队而不是被站点 RST。
+- **流中途 RST 可读化**：以前 `controller.error()` 让宿主只显示 `502 · The model stream was interrupted`；
+  现在补一帧 SSE 错误（`upstream_reset`，含原因与「可重试」），客户端能显示中文原因。
+- 上游非 2xx / 重试 / 连接失败全部进 magpie 日志（`service=freemodel`）。
+- 回归测试 19 → **21**：新增「建连 ECONNRESET 重试后恢复」「6 并发时同时在飞 ≤3」。
+
 ## 0.3.2 — 2026-12-10（上游偶发断流自动恢复）
 
 - **根因查明**：`glm-5.3-flash` 报 `502 · The model stream was interrupted. Please retry.` 是**freemodel 上游自己返回的**，

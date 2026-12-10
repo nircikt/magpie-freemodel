@@ -19,6 +19,7 @@ export const CODES = Object.freeze({
   upstreamUnavailable: "upstream_unavailable",
   upstreamError: "upstream_error",
   upstreamStalled: "upstream_stalled",
+  upstreamReset: "upstream_reset",
   upstreamUnstable: "upstream_unstable",
   rateLimited: "rate_limited",
   invalidRequest: "invalid_request",
@@ -106,8 +107,23 @@ function withIdleWatchdog(res, idleMs, model) {
       } catch (error) {
         if (timer) clearTimeout(timer)
         if (!stalled) {
+          // 上游中途 RST（ECONNRESET 等）：给客户端一帧可读的 SSE 错误再收尾，
+          // 不要让宿主只留一句 “The model stream was interrupted”。
+          stalled = true
           try {
-            controller.error(error)
+            const payload = {
+              error: {
+                message: `FreeModel 上游在输出途中断开了连接（${error?.message ?? error}），本条回答不完整，可重试`,
+                type: "freemodel_error",
+                code: CODES.upstreamReset,
+              },
+            }
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+          } catch {
+            // controller 已关闭
+          }
+          try {
+            controller.close()
           } catch {
             // 已关闭
           }
@@ -143,12 +159,108 @@ function withIdleWatchdog(res, idleMs, model) {
   return new Response(stream, { status: res.status, headers: res.headers })
 }
 
-export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null } = {}) {
+// 把一个 Response 的 body 包一层：body 读完/取消/异常时释放并发闸门名额。
+// 兜底：即使调用方不读 body，600 s 后也强制释放（防止名额泄漏把 provider 卡死）。
+function withRelease(res, release) {
+  if (!res) {
+    release()
+    return res
+  }
+  let done = false
+  const fin = () => {
+    if (done) return
+    done = true
+    try {
+      release()
+    } catch {
+      // 已释放
+    }
+  }
+  const guard = setTimeout(fin, 600_000)
+  guard?.unref?.()
+  if (!res.body || typeof ReadableStream !== "function") {
+    fin()
+    return res
+  }
+  const reader = res.body.getReader()
+  const stream = new ReadableStream({
+    async pull(controller) {
+      try {
+        const chunk = await reader.read()
+        if (chunk.done) {
+          fin()
+          try {
+            controller.close()
+          } catch {
+            // 已关闭
+          }
+          return
+        }
+        controller.enqueue(chunk.value)
+      } catch (error) {
+        fin()
+        try {
+          controller.error(error)
+        } catch {
+          // 已关闭
+        }
+      }
+    },
+    cancel() {
+      fin()
+      try {
+        reader.cancel()
+      } catch {
+        // 已断开
+      }
+    },
+  })
+  return new Response(stream, { status: res.status, headers: res.headers })
+}
+
+export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null, maxInflight = 3 } = {}) {
   const note = (message, level = "warn") => {
     try {
       onEvent?.(message, level)
     } catch {
       // 日志通道异常不影响转发
+    }
+  }
+
+  // 上游免费档 3 并发是硬限，超了不是返回 429，而是**直接 RST / 100 秒后 503**。
+  // 宿主 maxConcurrency 只管单个 provider 的同时请求数，多 agent + 「测试模型」并发时仍会超，
+  // 所以插件内再加一道 FIFO 闸门：同时最多 maxInflight 个上游请求在飞。
+  let inflight = 0
+  const waiters = []
+  async function acquire(signal) {
+    if (inflight < maxInflight) {
+      inflight += 1
+      return () => {
+        inflight -= 1
+        const next = waiters.shift()
+        if (next) next()
+      }
+    }
+    await new Promise((resolve, reject) => {
+      const waiter = () => {
+        cleanup()
+        inflight += 1
+        resolve()
+      }
+      const onAbort = () => {
+        cleanup()
+        const at = waiters.indexOf(waiter)
+        if (at >= 0) waiters.splice(at, 1)
+        reject(Object.assign(new Error("aborted while queued"), { name: "AbortError" }))
+      }
+      const cleanup = () => signal?.removeEventListener?.("abort", onAbort)
+      signal?.addEventListener?.("abort", onAbort, { once: true })
+      waiters.push(waiter)
+    })
+    return () => {
+      inflight -= 1
+      const next = waiters.shift()
+      if (next) next()
     }
   }
   return async function relayFetch(input, init = {}) {
@@ -225,6 +337,13 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         ? (typeof AbortSignal?.any === "function" ? AbortSignal.any([signal, timeoutSignal]) : signal)
         : (signal ?? timeoutSignal ?? undefined)
       let res
+      let release = null
+      try {
+        release = await acquire(signal)
+      } catch (error) {
+        if (signal?.aborted) return errorResponse(499, CODES.clientCanceled, "客户端已取消请求（还在等上游并发名额时被取消）")
+        return errorResponse(503, CODES.upstreamUnavailable, `等待上游并发名额失败：${error?.message ?? error}`)
+      }
       try {
         res = await fetchImpl(`${BASE}/chat/completions${search}`, {
           method: "POST",
@@ -234,6 +353,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
           redirect: "manual",
         })
       } catch (error) {
+        release?.()
         if (signal?.aborted) return errorResponse(499, CODES.clientCanceled, "客户端已取消请求")
         const name = String(error?.name ?? "")
         if (name === "TimeoutError" || name === "AbortError") {
@@ -243,16 +363,36 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
             `FreeModel 上游 ${Math.round(NONSTREAM_TIMEOUT_MS / 1000)} 秒没有回完整响应（模型 ${model} 挂起），已断开`,
           )
         }
-        return errorResponse(503, CODES.upstreamUnavailable, `连接 freemodel.in 失败：${error?.message ?? error}`)
+        // 站点在「建连/派发阶段」直接 RST（ECONNRESET、socket closed unexpectedly）时，
+        // 上游一个 token 都没产出、也没计费 —— 属于可安全重发的一类（实测 22:15 一轮
+        // 连续 6 条全挂在同一个 40 秒窗口里，重试就能过去）。超时不在此列。
+        const text = String(error?.message ?? error)
+        const resetLike = /ECONNRESET|ECONNREFUSED|EPIPE|socket (connection )?(was )?closed|socket hang up|connection reset/i.test(text)
+        if (resetLike && attempt < 3) {
+          const wait = attempt === 1 ? 600 : 1800
+          note(`FreeModel 建连被重置（第 ${attempt} 次，${text}），${wait}ms 后重试`)
+          await sleep(wait)
+          return send(attempt + 1)
+        }
+        note(`FreeModel 连接失败：${text}`)
+        return errorResponse(
+          503,
+          resetLike ? CODES.upstreamReset : CODES.upstreamUnavailable,
+          resetLike
+            ? `FreeModel 站点在建连阶段重置了连接（连续 ${attempt} 次，通常是站点侧 1~2 分钟的窗口性断连）：${text}`
+            : `连接 freemodel.in 失败：${text}`,
+          { retry_after: resetLike ? 5 : undefined },
+        )
       }
 
       const ctype = String(res.headers.get("content-type") || "")
       const isSse = /text\/event-stream/i.test(ctype)
 
-      // 真 SSE 且 2xx：原样透传（零拷贝），只加空闲看门狗
-      if (isSse && res.ok) return withIdleWatchdog(res, STREAM_IDLE_MS, model)
+      // 真 SSE 且 2xx：原样透传（零拷贝），只加空闲看门狗；名额随 body 结束释放
+      if (isSse && res.ok) return withRelease(withIdleWatchdog(res, STREAM_IDLE_MS, model), release)
 
       const textBody = await res.text().catch(() => "")
+      release?.()
       let parsed = null
       try {
         parsed = textBody ? JSON.parse(textBody) : null

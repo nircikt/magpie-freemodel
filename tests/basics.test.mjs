@@ -205,7 +205,7 @@ test("relay 连续 empty_answer 返回 429 与可读原因", async () => {
 })
 
 // 回归：POST 遇到上游 5xx / 连接失败绝不重试（双倍计费，dsh-plugin-dev §4）
-test("relay 对 5xx 与连接失败不重试", async () => {
+test("relay 对 5xx 不重试、对建连 RST 安全重试", async () => {
   let calls = 0
   const relay500 = createRelay({
     getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
@@ -235,8 +235,11 @@ test("relay 对 5xx 与连接失败不重试", async () => {
     method: "POST",
     body: JSON.stringify({ model: "gpt-6-luna", messages: [] }),
   })
-  assert.equal(connCalls, 1, "连接失败只能打一次")
+  assert.equal(connCalls, 3, "建连被 RST 时安全重试：共 3 次（零输出、未计费）")
   assert.equal(res2.status, 503)
+  const body2 = await res2.json()
+  assert.equal(body2.error.code, "upstream_reset")
+  assert.equal(body2.error.retry_after, 5)
 })
 
 // 回归：上游零输出断流（502 stream interrupted）重试一次即恢复
@@ -381,7 +384,54 @@ test("relay 正常 200 透传内容", async () => {
   assert.equal(res.status, 200)
   assert.deepEqual(await res.json(), JSON.parse(ok))
 })
+// 回归：建连 ECONNRESET 一次后即可成功（22:15 那轮 6 连挂的真实形态）
+test("relay 建连 ECONNRESET 重试后恢复", async () => {
+  let calls = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      calls += 1
+      if (calls === 1) throw new Error("ECONNRESET: The socket connection was closed unexpectedly")
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6.2-astra", messages: [] }),
+  })
+  assert.equal(calls, 2)
+  assert.equal(res.status, 200)
+})
 
-
-
-
+// 回归：并发闸门 —— 6 个并发请求，同时在飞的上游请求不超过 3
+test("relay 并发闸门限制上游同时在飞 ≤3", async () => {
+  let peak = 0
+  let live = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_testkey0123456789abcdef", metadata: {} }),
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      live += 1
+      peak = Math.max(peak, live)
+      await new Promise((r) => setTimeout(r, 15))
+      live -= 1
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    },
+  })
+  const calls = Array.from({ length: 6 }, () =>
+    relay("https://freemodel.in/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gpt-6.2-astra", messages: [] }),
+    }).then((r) => r.status),
+  )
+  const statuses = await Promise.all(calls)
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200, 200])
+  assert.ok(peak <= 3, `同时在飞 ${peak} 个，应 ≤3`)
+})
