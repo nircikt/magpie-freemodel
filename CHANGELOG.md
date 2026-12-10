@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.5 — 2026-12-10（`The model engine is temporarily at peak` 也纳入安全重试）
+
+- 真实日志里 `grok-4.7` 成片失败于上游 `503 The model engine is temporarily at peak`（上游容量满，零输出），
+  此前被当成普通 5xx 直接透传。现在这类「上游明示稍后再试」的 5xx 一并安全重试 **2 次**（1.2 s、2.5 s），
+  仍失败则回 `503 upstream_busy`，消息直接建议换 `claude-haiku-5.5` / `glm-5.3-flash`，并带 `retry_after: 10`。
 ## 0.3.4 — 2026-12-10（排队保护）
 
 - 并发闸门加**排队上限 45 s**：宿主对工具调用有 55 s 硬限，排到 45 s 还没空位的请求直接回
@@ -169,3 +174,4 @@
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+

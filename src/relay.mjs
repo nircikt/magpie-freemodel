@@ -457,11 +457,21 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       // 此时上游零输出、未计费，重试一次完全安全（实测重试后基本立刻成功）。
       const upstreamSaysRetry = !isSse
         && res.status >= 500
-        && /stream (was )?interrupted|please retry|try again|overloaded|temporarily unavailable/i.test(message)
-      if (upstreamSaysRetry && attempt < 2) {
-        note(`FreeModel 上游 ${res.status}（${code || "5xx"}）零输出断流，重试 1 次：${message}`)
-        await sleep(1200)
+        && /stream (was )?interrupted|please retry|try again|overloaded|temporarily (unavailable|at peak)|at peak|server (is )?busy|too busy|capacity/i.test(message)
+      if (upstreamSaysRetry && attempt < 3) {
+        const wait = attempt === 1 ? 1200 : 2500
+        note(`FreeModel 上游 ${res.status}（${code || "5xx"}）零输出：${message}，${wait}ms 后重试（第 ${attempt} 次）`)
+        await sleep(wait)
         return send(attempt + 1)
+      }
+      if (upstreamSaysRetry) {
+        note(`FreeModel 上游 ${res.status} 连续 ${attempt} 次拒绝：${message}`)
+        return errorResponse(
+          503,
+          CODES.upstreamBusy,
+          `FreeModel 站点侧连续三次拒绝（${message}）——这是上游容量/断流问题，不是账号或插件问题；先换 claude-haiku-5.5 或 glm-5.3-flash 通常就好`,
+          { retry_after: 10 },
+        )
       }
 
       if (res.status >= 500) {
