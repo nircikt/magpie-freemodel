@@ -6,7 +6,7 @@
 //   metadata = { email, uid, apiKey, cookies, tgVerifyUrl, tgVerified, tokensAllowance, tokensUsed, plan, savedAt }
 
 import { createHash } from "node:crypto"
-import { ORIGIN, FREE_LIMITS } from "./context.mjs"
+import { ORIGIN } from "./context.mjs"
 import { sessionClient, FreeModelError } from "./client.mjs"
 // auth.mjs -> client.mjs -> http.mjs 已存在依赖链，auth 直接引 http 的 pickApiKey 不构成循环
 // （http.mjs 只依赖 context.mjs）。复制一份正则的写法会在改一处漏一处。
@@ -190,10 +190,6 @@ export async function registerAccount({ name, email, password, phone = "", fetch
       registered: true,
     },
   }
-}
-
-export function limitsSummary() {
-  return { ...FREE_LIMITS }
 }
 
 // ---------------------------------------------------------------------------

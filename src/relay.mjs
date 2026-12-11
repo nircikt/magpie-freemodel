@@ -309,7 +309,7 @@ function busyResponse(stream, status, code, message, extra = {}) {
 const FALLBACK_CHAIN = ["claude-haiku-5.5", "glm-5.3-flash", "deepseek-v4.1-flash-1017", "gpt-6.2-astra"]
 const MAX_FALLBACK = 2
 
-// 在成功 SSE 流最前面插一帧 delta，说明发生了降级（不伪造模型输出��只是系统说明）
+// 在成功 SSE 流最前面插一帧 delta，说明发生了降级（不伪造模型输出，只是系统说明）
 function prependNotice(res, notice) {
   if (!notice || !res.body) return res
   const encoder = new TextEncoder()
@@ -586,6 +586,19 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       // TTFB 超时：上游过载时实测会先挂 70 秒才回 503，熔断拿到响应才生效，
       // 因此必须在「等响应头」阶段就限时断开。拿到响应头后立刻 clearTimeout，
       // body 交给 idle watchdog，不误伤正常慢流（grok 正常整条流可达 30~90 秒）。
+      let res
+      let release
+      const acquire = gateStore ? gateStore(maxInflight) : gateFor(key, maxInflight)
+      try {
+        release = await acquire(signal)
+      } catch (error) {
+        if (signal?.aborted) return errorResponse(499, CODES.clientCanceled, "客户端已取消请求（等待并发名额）")
+        if (String(error?.name) === "QueueTimeoutError") {
+          return errorResponse(503, CODES.upstreamBusy, "FreeModel 并发名额排队超时，请稍后重试", { retry_after: 5 })
+        }
+        return errorResponse(503, CODES.upstreamUnavailable, `等待上游并发名额失败：${error?.message ?? error}`)
+      }
+      // 上游计时只覆盖实际派发后的等待，不把本地排队算成模型过载。
       const TTFB_MS = 25_000
       const ttfb = new AbortController()
       const ttfbTimer = setTimeout(
@@ -599,25 +612,6 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       const upstreamSignal = typeof AbortSignal?.any === "function"
         ? AbortSignal.any(signals)
         : (signal ?? ttfb.signal)
-      let res
-      let release = null
-      // 闸门按账号 key 取（模块级，跨请求生效）；gateStore 供测试隔离
-      const acquire = gateStore ? gateStore(maxInflight) : gateFor(key, maxInflight)
-      try {
-        release = await acquire(signal)
-      } catch (error) {
-        if (signal?.aborted) return errorResponse(499, CODES.clientCanceled, "客户端已取消请求（还在等上游并发名额时被取消）")
-        if (String(error?.name) === "QueueTimeoutError") {
-          note(`上游并发名额排队超时：${error?.message ?? error}`)
-          return errorResponse(
-            503,
-            CODES.upstreamBusy,
-            "FreeModel 免费档只有 3 个上游并发名额，此刻都在用，排队 45 秒仍无空位；稍等几秒重试即可",
-            { retry_after: 5 },
-          )
-        }
-        return errorResponse(503, CODES.upstreamUnavailable, `等待上游并发名额失败：${error?.message ?? error}`)
-      }
       try {
         res = await fetchImpl(`${BASE}/chat/completions${search}`, {
           method: "POST",

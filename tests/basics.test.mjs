@@ -1419,7 +1419,7 @@ test("buildUsage tg 读取失败且无 meta 验证态时不误报「未解锁」
   assert.ok(metaVerified.windows.some((w) => w.limit === 1000000 && w.amount === 500000), "meta 兜底应给真实 used/limit")
 })
 
-test("checkin 瞬时失败与未验证都标 signIn:kept，未登录才 expired", async () => {
+test("checkin 一律不替凭据下失效判决：瞬时失败/未验证/本地读不到 key 都 kept", async () => {
   const { createCheckinHook } = await import("../src/checkin.mjs")
   const auth = { key: "fm_" + "c".repeat(40), metadata: {} }
   // tg 读取抛错 → kept
@@ -1437,9 +1437,45 @@ test("checkin 瞬时失败与未验证都标 signIn:kept，未登录才 expired"
   // getAuth 抛错 → kept
   const r3 = await hookFail(async () => { throw new Error("ipc") })
   assert.equal(r3.signIn, "kept")
-  // 无 key → expired
+  // 无 key → kept（第三十轮 LC 修正）：插件重载 / IPC 抖动时 getAuth 可能解析成 null 或 {}，
+  // 旧行为标 expired 会把密钥完好的健康账号打成「已登出」，网关随后 401「no key reached FreeModel」。
+  // checkin 拿不到上游终局否认，就不该替凭据下失效判决（§3）。
   const r4 = await hookFail(async () => ({ metadata: {} }))
-  assert.equal(r4.signIn, "expired")
+  assert.equal(r4.signIn, "kept")
+})
+
+// ===== 第三十轮：checkin 把「本地读不到 key」当凭据失效，打死健康账号（LC，高）=====
+test("checkin 读到空 auth 时标 kept，绝不把健康账号打成 expired（LC）", async () => {
+  const { createCheckinHook } = await import("../src/checkin.mjs")
+  const hook = createCheckinHook({ fetchImpl: async () => { throw new Error("should not be called") } })
+  for (const empty of [null, undefined, {}, { metadata: {} }, { access: "" }]) {
+    const r = await hook(async () => empty)
+    assert.equal(r.outcome, "failed")
+    assert.equal(r.signIn, "kept", "本地读不到 key 必须 kept：" + JSON.stringify(empty))
+  }
+})
+
+test("checkin 对会话端点 401/5xx 一律 kept，不替凭据下失效判决（LC 对照）", async () => {
+  const { createCheckinHook } = await import("../src/checkin.mjs")
+  const auth = { key: "fm_" + "j".repeat(40), metadata: { apiKey: "fm_" + "j".repeat(40), cookies: { PHPSESSID: "s" } } }
+  // /api/telegram/status 是会话端点：401 代表会话过期，不代表 fm_ key 被吊销。
+  // client.telegramStatus 把非 200 映射成 upstream_error、success:false 映射成 session_required，
+  // 两者都可恢复，所以 checkin 一律 kept（终局 invalid_key 分支只作防御，当前不可达）。
+  for (const status of [401, 403, 500, 503]) {
+    const hook = createCheckinHook({
+      fetchImpl: async () => new Response("nope", { status, headers: { "content-type": "text/plain" } }),
+    })
+    const r = await hook(async () => auth)
+    assert.equal(r.outcome, "failed")
+    assert.equal(r.signIn, "kept", "HTTP " + status + " 必须 kept，不得打死账号")
+  }
+  // success:false（只有 key 没会话）同样可恢复：用邮箱密码登一次就好
+  const noSession = createCheckinHook({
+    fetchImpl: async () => new Response(JSON.stringify({ success: false, error: "User not found" }),
+      { status: 200, headers: { "content-type": "application/json" } }),
+  })
+  const rn = await noSession(async () => auth)
+  assert.equal(rn.signIn, "kept", "缺会话不等于凭据失效")
 })
 
 // ===== 第十五轮：已验证但额度读不到的诚实窗口（BM）+ catalog UA 版本一致（BN）=====
@@ -1474,7 +1510,7 @@ test("catalog 拉 /v1/models 的 user-agent 用真实插件版本，不再硬编
 })
 
 // ===== 第十六轮：CSRF token 解析鲁棒性（BP）+ cookie Max-Age 误删（BS）=====
-test("formToken 与属性顺序/引号/中间属性无��，并兼容 csrf meta", async () => {
+test("formToken 与属性顺序/引号/中间属性无关，并兼容 csrf meta", async () => {
   const { formToken } = await import("../src/http.mjs")
   // 上游当前真实渲染
   assert.equal(formToken('<input type="hidden" name="_token" value="T0K" autocomplete="off">'), "T0K")
@@ -1960,7 +1996,7 @@ test("solvePuzzle 参数异常带 captcha_broken 码（HC）", async () => {
   assert.equal(err.code, "captcha_broken", "参数异常要带 code，调用方能区分站点异常与答错")
 })
 
-// ===== 第二十五轮：tg 读失败把 false/0 固化进 metadata���IA）+ validateKey 只判 data 真值（IB）=====
+// ===== 第二十五轮：tg 读失败把 false/0 固化进 metadata（IA）+ validateKey 只判 data 真值（IB）=====
 test("登录时 tg 读失败不得把「未解锁/额度 0」写进 metadata（IA）", async () => {
   const { loginWithCookies, tgMeta } = await import("../src/auth.mjs")
   const key = "fm_" + "b".repeat(40)
@@ -2131,7 +2167,7 @@ test("registerMany 不得 trim 密码，必须原值传给上游与账本（LA�
     assert.equal(seen.length, 1)
     assert.equal(seen[0].password, rawPw, "传给上游的密码必须是原值，不能 trim")
     const rows = JSON.parse(rf(ledger, "utf8"))
-    assert.equal(rows[0].password, rawPw, "账本里的密码也��须是原值")
+    assert.equal(rows[0].password, rawPw, "账本里的密码也必须是原值")
     assert.ok(!String(out.results[0].key ?? "").includes("g".repeat(20)), "回显必须打码")
   } finally {
     rmSync(dir, { recursive: true, force: true })

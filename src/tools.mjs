@@ -44,7 +44,7 @@ function acquireLedgerLock(lockPath, timeoutMs = 8000) {
     }
   }
 }
-// 返回 null=成功，字符���=失败原因。读-合并-原子写全程在锁内。
+// 返回 null=成功，字符串=失败原因。读-合并-原子写全程在锁内。
 async function saveLedger(saved, accountsPath) {
   const run = ledgerChain.then(async () => {
     const lockPath = `${accountsPath}.lock`
@@ -150,8 +150,7 @@ export async function statusInfo({ fetchImpl = globalThis.fetch, store = readSto
 
   let models = null
   try {
-    // client.models() 不带 Authorization，/v1/models 只认 fm_ Bearer → 永远 401，
-    // live 目录名存实亡。validateKey 才带 key。
+    // 带 key 读取账号可用目录；匿名端点返回的是公开目录，不代表账号权益。
     if (key) {
       const vr = await client.validateKey(key)
       models = vr?.ok ? vr.models : null

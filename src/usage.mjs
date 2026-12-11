@@ -14,7 +14,7 @@ const fmt = (n) => (Number.isFinite(n) ? n.toLocaleString("en-US") : "—")
 // 不是额度周期起点。用它推出来的「重置日」随统计 range 漂移（7d 恒 now+23d、30d 恒 now+30d），
 // 是编造的数据（dsh-plugin-dev §4：厂商没报就不写）。上游没有权威的周期起点字段，就不报 resetsAt。
 
-export function buildUsage({ auth, tg, series, tgFailed = false } = {}) {
+export function buildUsage({ auth, tg, tgFailed = false } = {}) {
   const meta = metaOf(auth)
   const windows = []
   const allowance = Number(tg?.tokens_allowance ?? meta.tokensAllowance ?? 0)
@@ -83,16 +83,12 @@ export function createUsageReader({
     if (cache.value && cache.authId === authId && now() - cache.at < ttl) return cache.value
 
     const client = sessionClient({ fetchImpl, cookies })
-    const hasSession = Object.keys(cookies).length > 0
-    // 两个请求并行，省掉一半等待
-    const [tgRes, usageRes] = await Promise.allSettled([
-      client.telegramStatus(),
-      hasSession ? client.usage("7d") : Promise.resolve(null),
-    ])
-    const tg = tgRes.status === "fulfilled" ? tgRes.value : null
-    const series = usageRes.status === "fulfilled" ? usageRes.value?.series ?? null : null
-    const failed = tgRes.status !== "fulfilled"
-    const value = buildUsage({ auth, tg, series, tgFailed: failed })
+    // 配额卡片仅消费 TG 总账；按天明细由 usage 工具按需读取。
+    // 不再额外请求 usage/data 与 usage/logs 后丢弃结果。
+    let tg = null
+    let failed = false
+    try { tg = await client.telegramStatus() } catch { failed = true }
+    const value = buildUsage({ auth, tg, tgFailed: failed })
     cache = { at: now(), authId, value, failed }
     return value
   }

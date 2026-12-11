@@ -13,7 +13,7 @@
 //   POST /dashboard/referral/claim  {code}
 //   POST /logout
 
-import { ORIGIN, CHAT_TIMEOUT_MS } from "./context.mjs"
+import { ORIGIN } from "./context.mjs"
 import { createHttp, formToken, pickApiKey, pickTelegramState, pickReferralLink } from "./http.mjs"
 import { solveCaptcha } from "./captcha.mjs"
 
@@ -192,13 +192,6 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
     }
   }
 
-  async function models() {
-    const res = await request("GET", "/v1/models", { headers: { Accept: "application/json" } })
-    if (res.status === 401) throw new FreeModelError("API Key 无效", { status: 401, code: "invalid_key" })
-    if (res.status !== 200 || !res.json?.data) throw new FreeModelError(`读取模型列表失败：HTTP ${res.status}`, { status: 502 })
-    return res.json.data
-  }
-
   async function validateKey(key) {
     const res = await request("GET", "/v1/models", {
       headers: { Accept: "application/json", Authorization: `Bearer ${String(key).trim()}` },
@@ -209,17 +202,6 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
     return { ok: false, status: res.status, body: res.text?.slice(0, 200) ?? "" }
   }
 
-  async function chatOnce({ key, body, stream = false, signal }) {
-    return request("POST", "/v1/chat/completions", {
-      json: body,
-      signal,
-      timeout: CHAT_TIMEOUT_MS,
-      redirect: "manual",
-      headers: { Authorization: `Bearer ${key}`, Accept: stream ? "text/event-stream" : "application/json" },
-      raw: true,
-    })
-  }
-
   return {
     login,
     register,
@@ -228,9 +210,7 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
     usage,
     referral,
     claimReferral,
-    models,
     validateKey,
-    chatOnce,
     cookies: () => http.jar.all(),
     request,
   }

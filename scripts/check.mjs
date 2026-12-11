@@ -71,7 +71,7 @@ for (const [label, pattern] of [
 
 // ---------- 运行时形状 ----------
 const mod = await import(pathToFileURL(join(root, "index.mjs")).href)
-// 0.4.9：原来取「第一个 length<=2 的导出函数」当工厂，任何新增的具名 helper 都会��掉 default，
+// 0.4.9：原来取「第一个 length<=2 的导出函数」当工厂，任何新增的具名 helper 都会挤掉 default，
 // 后续断言就对着错误的对象跑。现在直接认 default；具名导出允许，但必须是 default 的别名，
 // 不能是另一个无关工厂（否则「单工厂」契约就破了）。
 const strayFnExports = Object.entries(mod).filter(([k, v]) => k !== "default" && typeof v === "function" && v !== mod.default)

@@ -20,14 +20,22 @@ export function createCheckinHook({ fetchImpl = globalThis.fetch } = {}) {
       return { outcome: "failed", message: `读取 FreeModel 登录态失败：${error?.message ?? error}`, signIn: "kept" }
     }
     if (!keyOf(auth)) {
-      return { outcome: "failed", message: "FreeModel 未登录", signIn: "expired" }
+      // 缺 key ≠ 凭据被吊销：插件重载 / IPC 抖动时 getAuth() 可能解析成 null 或 {}。
+      // 旧代码在这里标 expired，把一个密钥完好的健康账号直接打成「已登出」——
+      // 实测 0.4.30 重装窗口里 providers 显示 ○ signed out，网关随后 401「no key reached FreeModel」。
+      // §3：只有上游终局否认（401 invalid_key）才 expired；本地读不到一律 kept，让宿主下次重试。
+      return {
+        outcome: "failed",
+        message: "FreeModel 登录态暂时读不到（本机状态问题，不代表凭据失效）；若确实未登录，请在 magpie 里登录一次",
+        signIn: "kept",
+      }
     }
     const client = sessionClient({ fetchImpl, cookies: cookiesOf(auth) })
     let tg
     try {
       tg = await client.telegramStatus()
     } catch (error) {
-      // 瞬时读取失败 ≠ 账号坏：与上面 getAuth 失败一致标 kept，别让宿主把有效账号打死（§3）
+      // 此端点验证会话而非 API key：会话过期或网络错误均保留凭据。
       return { outcome: "failed", message: `读取额度失败：${error?.message ?? error}`, signIn: "kept" }
     }
 

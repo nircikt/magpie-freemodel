@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.31 — 2026-12-12
+
+- 修复并发排队消耗上游 TTFB 预算：拿到名额后才启动响应头计时，避免未派发就误熔断与连锁降级。
+- 发布此前未部署的 checkin 修复：本地读不到登录态时保留凭据，不把健康账号标为失效；会话端点错误同样保留凭据。
+- 精简配额刷新：仅请求 Telegram 总账，不再额外读取后丢弃 usage/data 与 usage/logs，每次刷新减少 2 个上游请求。
+- 删除零调用的 client.models、chatOnce、limitsSummary 及孤立常量；保留有独立职责的流处理器与回归测试。
+- 修复历史替换字符污染，保持既有文件行尾，移除测试 diff 噪音。
+- 新增排队与真实 TTFB 超时、排队失败、单请求配额刷新回归测试。
+
+
 ## 0.4.30 — 2026-12-12（第二十九轮自检：注册静默改写密码 + offset 越界静默返回 0）
 
 深审 index.mjs 全部 248 行（loader / 契约接线 / 6 个工具的 args 与 abort 透传）、tools.mjs 尾部（keys/referral/registerMany）与 checkin.mjs 67 行，查出 **2 个问题（1 高 1 中）**。单测 100 → 103。
@@ -18,7 +28,7 @@
 ### 回归测试（新增 3 条）+ 前后对照（验证铁律）
 
 LA 正例：密码 `"  pass1234  "` → registerImpl 收到的与账本写入的都必须是原值；回显仍打码。
-LA 对照：全空白密�� `"    "` 仍判「缺 email 或 password」，不得真的去注册。
+LA 对照：全空白密码 `"    "` 仍判「缺 email 或 password」，不得真的去注册。
 LB：offset=5 / accounts 1 条 → ok:false 且 error 含「offset=5 超出范围」「只有 1 条」，registerImpl 零调用。
 
 - 修复前（临时改回 trim + 关掉越界守卫复现）：**101 通过 / 2 失败**，
@@ -31,7 +41,7 @@ LB：offset=5 / accounts 1 条 → ok:false 且 error 含「offset=5 超出范�
 深审 relay.mjs 全部 936 行（错误翻译 / 降级链 / 闸门 / 看门狗 / 目录缓存）与 http.mjs 169 行，查出 **1 个高危问题**。单测 98 → 100。
 
 - **KA（高危）非流式成功响应的正文被当成错误体做关键词匹配**：
-  `const message = String(parsed?.error?.message ?? textBody ?? "")` —— ��功响应没有 error 字段，
+  `const message = String(parsed?.error?.message ?? textBody ?? "")` —— 成功响应没有 error 字段，
   message 兜底成**整个 JSON 正文**；随后 `emptyAnswer`（`/no content|no answer|no response/i`）与
   `modelOverloaded`（`/capacity|overloaded|temporarily unavailable|at peak capacity/i`，**且完全没有状态码守卫**）
   都拿它匹配。后果：用户问「服务器容量多大」、模型答 "The server capacity is 1000 requests per second."，
@@ -98,12 +108,12 @@ statusInfo 的 tokensAllowance 不得为 0，须为含「未知」的字符串�
   只有真实有限数值才落 allowance/used。三处统一调用，避免改一处漏两处。
 - **IB（低）validateKey 只判 `data` 真值**：
   `data:{}` / `data:"abc"` 这类畸形信封也被当成「Key 有效」，登录成功但 `metadata.models` 是
-  undefined 或字符���长度（假数字）。修复：要求 `Array.isArray(res.json.data)`。
+  undefined 或字符串长度（假数字）。修复：要求 `Array.isArray(res.json.data)`。
 
 ### 回归测试（新增 2 条）
 
 IA：loginWithCookies 在 tg 返回 success:false 时，metadata 不得有 tgVerified:false / tokensAllowance:0，
-必须有 tgReadFailed:true；tgMeta 三态（缺字段���写 0 / 齐全正常落库 / null 只标失败）。
+必须有 tgReadFailed:true；tgMeta 三态（缺字段不写 0 / 齐全正常落库 / null 只标失败）。
 IB：validateKey 对 data:{} 与 data:"abc" 都判 ok:false，正常数组 ok:true。
 
 单测 97 通过 / 自检 32 通过。
@@ -155,7 +165,7 @@ GC：403 + code:null + message 含 telegram_verification_required → 429 + Retr
 - **FA（中）modelEntryFromApi 把空数组当成「上游显式声明」**：
   `capabilities:[]` → tool_call/reasoning 判 false（宿主不给这些模型发 tools）；
   `input_modalities:[]` → input.text=false（模型被踢出 chat 列表）。空数组是「没声明」不是「声明没有」，
-  应与字段缺��一样走静态实测表兜底。修复：hasCaps/hasMods 都加 length>0 判定，只有非空数组才算上游表态。
+  应与字段缺失一样走静态实测表兜底。修复：hasCaps/hasMods 都加 length>0 判定，只有非空数组才算上游表态。
   （上轮子代理标注「需上游证据」的那条，本轮从逻辑确证：空数组必然误关能力。）
 - **FB（低）client.usage 会话失效 302 报 upstream_error 而非 session_required**：
   用量端点跳登录页时旧代码抛「HTTP 302 upstream_error」，usageInfo 的 needsSession 判定漏掉这条路径
@@ -177,7 +187,7 @@ FB：usage 端点 302→login 必须抛 session_required。
 - **EC（中）checkin 已验证但额度缺失时拼「剩余 0 / 0 tokens（0%）」**：
   把「读不到」谎报成「用完了」，误导账号状态判断（dsh-plugin-dev V3：缺值用描述性兜底，禁 ?? 0 拼数字）。
   修复：verified 且 allowance 缺失/≤0 时如实报「没读到额度数字，稍后用 status 复核」，不标 expired。
-- **EE（中���register offset 数字字符串被静默归 0**：
+- **EE（中）register offset 数字字符串被静默归 0**：
   宿主/脚本传 "2"（字符串）时 Number.isInteger 判 false → offset=0 → 同一批账号重复注册（白耗拼图尝试 + email_taken）。
   修复：index.mjs 与 tools.mjs 两处都先 Number() 归一再判整数。
 - **EF（低）cookie jar 删除漏负 Max-Age 与过去 Expires**（子代理实证）：
@@ -298,10 +308,10 @@ alertMessage：标准 / 多一个 class / alert-danger / success / alert-info �
   旧正则 `name="_token"\s+value="..."` 要求 name 紧跟 value。实测上游当前是
   `<input type="hidden" name="_token" value="..." autocomplete="off">`（type 在 name 前、
   name 紧跟 value）所以今天能用；但对抗样本实测全 false：属性换序（value 在 name 前）、
-  name 与 value 之间夹 type、单引号、csrf-token meta 标签——���意一种都让 formToken 返回空，
+  name 与 value 之间夹 type、单引号、csrf-token meta 标签——任意一种都让 formToken 返回空，
   登录/注册 CSRF 静默失败。修复：逐个 `<input>` 标签解析，先认 name="_token"（单双引号皆可）
   再取该标签内 value（与属性顺序无关），并兼容 `<meta name="csrf-token" content="...">`。
-  复测真实登录页仍抠出 40 字符 token（无回归），四个对抗样本全部通过���
+  复测真实登录页仍抠出 40 字符 token（无回归），四个对抗样本全部通过。
 - **BS（低）cookie jar 用 /max-age=0/ 子串判过期会误删 Max-Age=0123**：
   `Max-Age=0123`（=123 秒，有效）含子串 "max-age=0" → 被当过期错删。
   修复：正则提取完整数值 `max-age=(\d+)`，仅 `Number<=0` 才删。
@@ -320,7 +330,7 @@ cookie jar：Max-Age=3600 保留 / Max-Age=0123 保留（不误删）/ Max-Age=0
   上轮生产探针实证 `windows: []`——当 meta.tgVerified=true 但 telegramStatus 失败、
   且 metadata 没有 tokensAllowance 时，allowance=0 → `verified && allowance>0` 不成立，
   又因 verified=true 不走未解锁分支 → 一个窗口都不推，用户看不到任何额度信息。
-  修复：补 `else if (verified && tgFailed)` 分支，如实报���已解锁 1M/月，但本次额度数字暂时读取失败」。
+  修复：补 `else if (verified && tgFailed)` 分支，如实报「已解锁 1M/月，但本次额度数字暂时读取失败」。
 - **BN（中）catalog 拉 /v1/models 的 user-agent 仍硬编码 `magpie-freemodel/0.3`**：
   第九轮把 relay 主请求的 UA 改成读 PLUGIN_VERSION，却漏了 createCatalog.load 这条（relay 873）。
   同一插件两个出口报不同版本，站点侧日志/风控看到陈旧版本号。修复：改用 `magpie-freemodel/${PLUGIN_VERSION}`。
@@ -488,7 +498,7 @@ AGENTS.md 明确要求「改动前先读 README 的逆向契约一节」，十�
   修复：新增第 10 步真跑 `relay /v1/models`（判 HTTP + 解析出的模型数），
   第 11 步真跑 `relay /v1/chat/completions`（判 HTTP + `[DONE]` + 无业务错误 + **流内必须有 usage**，
   最后一条同时是 0.4.9 注入的回归哨兵）。任一不满足直接抛错，不再静默通过。
-- **AK（低）上��� UA 版本号硬编码 `0.2`**：一路发到 0.4.9 都没变，上游看到的客户端版本是错的，
+- **AK（低）上游 UA 版本号硬编码 `0.2`**：一路发到 0.4.9 都没变，上游看到的客户端版本是错的，
   排障会误导。改为从 `package.json` 读一次（读不到退回 `unknown`，绝不因此让请求失败）。
 - **AO（低）live-check 缺参数守卫**：不给 argv[2] 时 `readFileSync(undefined)` 抛裸 TypeError。
   改为打印用法并 exit 2。
@@ -515,7 +525,7 @@ src 已全部逐行过审，这轮转向两处**从未审过的地方**：`scrip
 ### 自检脚本的假通过（比产品 bug 更值得修——它给前七轮发了通行证）
 
 - **AC（高）本机路径扫描形同虚设**：原 `/\b[A-Za-z]:\\\\Users|C:\\Users/` 只认 C 盘单反斜杠
-  或任意盘**双**反斜杠。实测 `D:\Users\` / `D:/Users/` / `E:\Users\` **全部漏检**���—而本工作区就在 D 盘。
+  或任意盘**双**反斜杠。实测 `D:\Users\` / `D:/Users/` / `E:\Users\` **全部漏检**——而本工作区就在 D 盘。
   改为 `/\b[A-Za-z]:[\\/]Users[\\/]/i`：任意盘符 + 两种分隔符。
 - **AD（高）明文密钥扫描漏掉真实 key 形态**：原 `/\bfm_(live|test)_[A-Za-z0-9]{16,}/`
   要求 live/test 中缀且字符集不含 `_ -`，而本项目真实 key 是 `fm_<hex>`（**无中缀**）。
@@ -535,7 +545,7 @@ src 已全部逐行过审，这轮转向两处**从未审过的地方**：`scrip
   实测 `usage.jsonl`：195 条 200 成功里 **175 条 in=out=0**（只有非流式的 20 条有值）。
   直连上游对照实测：不带该参数 → 无 usage；带 `stream_options:{include_usage:true}`
   → 立刻返回 `{"prompt_tokens":16,"completion_tokens":12,"total_tokens":28}`。
-  修复：流式且调用方未显式设置时注入该参数���不覆盖调用方选择，非流式不注入）。
+  修复：流式且调用方未显式设置时注入该参数（不覆盖调用方选择，非流式不注入）。
   注意 `outBody` 在模型名未改写时会复用原始 `text`，所以必须同步改写 `text`，否则注入发不出去。
 
 ### 真实运行数据（八轮修复的成效对照）
@@ -603,7 +613,7 @@ dashboard 路径（/dashboard/keys vs /dashboard/api-keys）、key 在 HTML 里�
 这轮审 relay 的错误翻译尾段（此前从未逐行读过），查出 3 个。单测 45 → 48。
 
 - **U（中）`upgrade_required` 提示里硬编码了已下线的模型**：文案写「免费档只有 … GPT-6 Luna …」，
-  �� `gpt-6-luna` 2026-12-10 已下线（项目 AGENTS.md 明确记录只剩 5 个）——
+  而 `gpt-6-luna` 2026-12-10 已下线（项目 AGENTS.md 明确记录只剩 5 个）——
   等于引导用户去用一个不存在的模型，且与项目自己的说明矛盾。
   修复：改为从 `FREE_MODELS` 实时生成名单，永不再陈旧。
 - **W（中高）三条错误返回路径不走降级，触发宿主 6 次重试拖 ~60s**：
@@ -639,7 +649,7 @@ dashboard 路径（/dashboard/keys vs /dashboard/api-keys）、key 在 HTML 里�
   已核实当前 `send()` 没有重复释放路径（`release?.()` 在错误分支之前就调用，降级链不叠槽），
   所以这是防御性加固而非已复现故障：改为每次 acquire 返回独立的一次性 release。
 
-本轮另核实无误（未改）：`catalog.load` 内部全捕获，`provider.models` 的静态��底可达；
+本轮另核实无误（未改）：`catalog.load` 内部全捕获，`provider.models` 的静态兜底可达；
 `switchTo` 前已释放名额，降级链不会一个请求占满 3 槽；`auth.maxConcurrency=3` 与契约一致；
 六个工具的 args schema 均 `additionalProperties:false`，register 的 `maxItems:3` 与 55s 预算匹配。
 ## 0.4.4 — 2026-12-11（第三轮自检：审完最后三个未逐行读过的文件，再查 5 个）
@@ -654,7 +664,7 @@ dashboard 路径（/dashboard/keys vs /dashboard/api-keys）、key 在 HTML 里�
 - **O 拼图参数不合理时静默返回 x=0**：`maxX = width - size` ≤0 时循环一次都不跑，
   `bestX` 保持 0 就去撞验证、白白消耗尝试次数。修复：明确抛错。
 - **P 短 key 打码会几乎泄露全文**：`slice(0,10)+slice(-4)` 对 14 字符的 key 就是全文。
-  修复：按长度自适应，保证至�� 8 字符不露面、露出不超过一半。
+  修复：按长度自适应，保证至少 8 字符不露面、露出不超过一半。
   实测真实 key（51 字符）打码后只露 14 字符。
 - **Q status 把读取失败说成「未验证」**：`tg?.verified` 在读取异常时是 undefined，
   note 却断言「未验证：1M 免费额度处于锁定状态」——账号明明已解锁。
@@ -687,7 +697,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
   再到下游抛误导性的「会话已失效」。修复：`redirectMeansSuccess()` —— 跳 dashboard 算成功，
   跳回 login/register 或缺 location 一律失败。login 与 register 都改。
 
-本轮另核实���误（未改）：`withRelease` 的 `done` 幂等守卫（不会重复释放）；
+本轮另核实无误（未改）：`withRelease` 的 `done` 幂等守卫（不会重复释放）；
 `keyOf` 优先级 `auth.key > metadata.apiKey > access(仅 fm_)`；`sessionClient` 确有导出 `request`/`cookies`
 （Cookie 导入登录没断）；`authorize` 秒回、网络在 `callback`；完整 key 只落盘、工具返回打码。
 ## 0.4.2 — 2026-12-11（全面自检：8 个 bug，含 1 个高危）
@@ -737,7 +747,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - **真凶定位**：curl 直连上游 grok-4.7 过载时 **4.7~5.3 秒**就返回完整 503。
   但经插件后 gateway 日志 `failed: 503 after 1m0.456s`，中间夹着 6 条「熔断中，快速失败」——
   **插件毫秒级返回，是 magpie host 对 503 自动重试了 6 次**，把总耗时拖到 60 秒。
-  0.3.8/0.3.9 的 TTFB/错误体超��方向没错但没解决这个：503 本身就是重试触发器。
+  0.3.8/0.3.9 的 TTFB/错误体超时方向没错但没解决这个：503 本身就是重试触发器。
 - **修复**：流式请求的过载/熔断/TTFB 超时/错误体超时，一律改回 **200 + 一帧 SSE error**
   （与 idle watchdog 同一模式）。host 视为成功不再重试，客户端立刻拿到可读错误帧。
   非流式仍走状态码（`busyResponse(stream, ...)` 统一出口）。

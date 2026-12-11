@@ -90,7 +90,7 @@ export function createHttp({ fetchImpl = globalThis.fetch, jar = createJar(), ti
     const timer = setTimeout(() => ctrl.abort(), timeout ?? timeoutMs)
     const onAbort = () => ctrl.abort()
     signal?.addEventListener?.("abort", onAbort, { once: true })
-    // 监听器对「添加��就已 abort」的 signal 不触发：不补这一刀，预取消的请求仍会真的发出去
+    // 监听器对「添加时就已 abort」的 signal 不触发：不补这一刀，预取消的请求仍会真的发出去
     // （55s 工具超时已过/用户已取消时还在打上游，白耗额度与拼图尝试次数）
     let res
     try {

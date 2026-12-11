@@ -34,11 +34,9 @@ export const FREE_LIMITS = Object.freeze({
 })
 
 export const TELEGRAM_BOT = "@FreeModels_bbot"
-export const TELEGRAM_CHANNEL = "@FreeModel_in"
 
 // 时间预算
 export const REQUEST_TIMEOUT_MS = 30_000
-export const CHAT_TIMEOUT_MS = 600_000
 export const ME_TTL_MS = 60_000
 
 // 声明给 magpie 的上下文上限：免费档 maxPromptTokens=128K 是硬限，
@@ -103,7 +101,7 @@ export function modelEntryFromApi(m) {
   // 没有 capabilities / input_modalities / context_window。若照搬空数组，会把
   // tool_call / vision / reasoning 全判 false——而实时目录是正常路径（catalog 成功时），
   // 等于宿主不给这些模型发 tools、不发图，功能全废。
-  // 正解：上游显��给了就用上游；没给就用静态实测表兜底（未知模型保守默认）。
+  // 正解：上游显式给了就用上游；没给就用静态实测表兜底（未知模型保守默认）。
   // 空数组 = 「没声明」，不是「声明没有」：capabilities:[] 若当成显式声明会把 tool_call/reasoning
   // 判 false（宿主不发 tools）；input_modalities:[] 会让 input.text=false（模型被踢出 chat 列表）。
   // 两者都必须与「字段缺失」一样走静态实测表兜底，只有非空数组才算上游真的表了态。
