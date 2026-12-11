@@ -2000,3 +2000,33 @@ test("validateKey 要求 data 是数组，畸形信封不算有效 Key（IB）",
   assert.equal(good.ok, true)
   assert.equal(good.models.length, 1)
 })
+
+// ===== 第二十六轮：statusInfo 的 ?? 0 兜底在展示层重建假额度（JA）=====
+test("statusInfo 在 tg 读失败且 meta 无额度时不得展示 0（JA）", async () => {
+  const { statusInfo } = await import("../src/tools.mjs")
+  const key = "fm_" + "d".repeat(40)
+  const store = {
+    freemodel: {
+      key,
+      metadata: {
+        apiKey: key,
+        savedAt: new Date().toISOString(),
+        // 模拟第二十五轮后 tgMeta 的正确行为：读失败时不落 tokensAllowance/tokensUsed
+        tgReadFailed: true,
+      },
+    },
+  }
+  const out = await statusInfo({
+    store,
+    fetchImpl: async (url) => {
+      if (url.includes("/api/telegram/status")) return new Response(JSON.stringify({ success: false, error: "timeout" }), { status: 200, headers: { "content-type": "application/json" } })
+      if (url.includes("/v1/models")) return new Response(JSON.stringify({ data: [{ id: "claude-haiku-5.5" }] }), { status: 200, headers: { "content-type": "application/json" } })
+      return new Response("", { status: 404 })
+    },
+  })
+  assert.equal(out.signedIn, true)
+  assert.notEqual(out.tokensAllowance, 0, "不得展示 0（0=用完了，会误导用户）")
+  assert.notEqual(out.tokensRemaining, 0, "不得展示 0")
+  assert.equal(typeof out.tokensAllowance, "string", "应为描述性兜底文案")
+  assert.match(out.tokensAllowance, /未知/)
+})

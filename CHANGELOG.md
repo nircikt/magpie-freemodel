@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.27 — 2026-12-12（第二十六轮自检：statusInfo 展示层 ?? 0 重建假额度）
+
+深审 tools.mjs 全部 438 行（6 个工具实现）与 usage.mjs，查出 **1 个问题（中）**。单测 97 → 98。
+
+- **JA（中）statusInfo 的 `?? 0` 兜底在展示层重建假额度**：
+  第二十五轮 `tgMeta()` 已不再把 tg 读失败写成 `tokensAllowance: 0`，但 `statusInfo` 第 161 行
+  `Number(meta.tokensAllowance ?? tg?.tokens_allowance ?? 0)` 在 meta 无此字段、tg 为 `{error:...}` 时
+  仍走 `?? 0` → 展示层又断言「额度 0」（0=用完了），与 IA 同一类错误在另一层复现。
+  修复：只取 `Number.isFinite` 且 > 0 的真实值；缺值时返回描述性文案「未知（tg 读取失败或未解锁）」，
+  而不是数字 0。`usage.mjs` 的 `buildUsageWindows` 对 NaN 已正确返回空数组，无需改动。
+
+### 回归测试（新增 1 条）
+
+JA：store 中 meta 只有 tgReadFailed:true、无 tokensAllowance，tg 返回 success:false →
+statusInfo 的 tokensAllowance 不得为 0，须为含「未知」的字符串。
+
+单测 98 通过 / 自检 32 通过。
 ## 0.4.26 — 2026-12-12（第二十五轮自检：tg 读失败固化假状态 + validateKey 畸形信封）
 
 深审 auth.mjs 全部 453 行（四种登录入口 / 凭据归一化 / 邮箱与深链抠取）与 client.mjs 校验路径，查出 **2 个问题（1 高 1 低）**。单测 95 → 97。
@@ -863,6 +880,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
