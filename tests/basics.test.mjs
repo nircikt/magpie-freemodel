@@ -1906,3 +1906,56 @@ test("relay 403 的 Telegram 码只写在 message 里也翻译成 unlock 提示�
   assert.equal(j.error.code, "telegram_verification_required")
   assert.match(j.error.message, /unlock/)
 })
+
+// ===== 第二十四轮：调色板图缺 PLTE 静默产黑图（HA）+ verify HTTP 错误被当答错烧尝试（HB）+ 参数异常无 code（HC）=====
+test("decodePng 调色板图缺 PLTE 直接报错，不产黑图（HA）", async () => {
+  const { decodePng } = await import("../src/png.mjs")
+  const { deflateSync } = await import("node:zlib")
+  const crc32 = (buf) => { let c = 0xffffffff; for (let i = 0; i < buf.length; i++) { c ^= buf[i]; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)) } return (c ^ 0xffffffff) >>> 0 }
+  const chunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const t = Buffer.from(type, "ascii"); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data]))); return Buffer.concat([len, t, data, crc]) }
+  const w = 4, h = 2
+  const raw = Buffer.alloc(h * (1 + w)); let o = 0
+  for (let y = 0; y < h; y++) { raw[o++] = 0; for (let x = 0; x < w; x++) raw[o++] = 1 }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 3
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))])
+  assert.throws(() => decodePng(png), /PLTE|调色板/, "缺 PLTE 必须报错（黑图会算错 x 白耗尝试次数）")
+})
+
+test("solveCaptcha：verify 回 HTTP 500/419 立即停止，不烧 4 次尝试（HB）", async () => {
+  const { solveCaptcha } = await import("../src/captcha.mjs")
+  const { deflateSync } = await import("node:zlib")
+  const crc32 = (buf) => { let c = 0xffffffff; for (let i = 0; i < buf.length; i++) { c ^= buf[i]; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)) } return (c ^ 0xffffffff) >>> 0 }
+  const chunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const t = Buffer.from(type, "ascii"); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data]))); return Buffer.concat([len, t, data, crc]) }
+  const w = 200, h = 10, s = 40
+  const raw = Buffer.alloc(h * (1 + w * 4)); let o = 0
+  for (let y = 0; y < h; y++) { raw[o++] = 0; for (let x = 0; x < w; x++) { raw[o++] = 200; raw[o++] = 200; raw[o++] = 200; raw[o++] = 255 } }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6
+  const bg = "data:image/png;base64," + Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]).toString("base64")
+
+  let news = 0
+  const request = async (m, p) => {
+    if (p === "/captcha/new") { news += 1; return { status: 200, json: { id: "c1", bg, y: 3, size: s } } }
+    return { status: 419, json: null, text: "CSRF token mismatch" }
+  }
+  let err = null
+  try { await solveCaptcha({ request }) } catch (e) { err = e }
+  assert.ok(err, "HTTP 层失败必须抛错")
+  assert.equal(err.code, "captcha_submit_failed", "应报 captcha_submit_failed")
+  assert.equal(news, 1, "只应拉 1 次验证码，不能 4 轮全打在同一处烧尝试次数")
+})
+
+test("solvePuzzle 参数异常带 captcha_broken 码（HC）", async () => {
+  const { solvePuzzle } = await import("../src/captcha.mjs")
+  const { deflateSync } = await import("node:zlib")
+  const crc32 = (buf) => { let c = 0xffffffff; for (let i = 0; i < buf.length; i++) { c ^= buf[i]; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)) } return (c ^ 0xffffffff) >>> 0 }
+  const chunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const t = Buffer.from(type, "ascii"); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data]))); return Buffer.concat([len, t, data, crc]) }
+  const w = 40, h = 4
+  const raw = Buffer.alloc(h * (1 + w * 4)); let o = 0
+  for (let y = 0; y < h; y++) { raw[o++] = 0; for (let x = 0; x < w; x++) { raw[o++] = 200; raw[o++] = 200; raw[o++] = 200; raw[o++] = 255 } }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))])
+  let err = null
+  try { solvePuzzle({ bgB64: "data:image/png;base64," + png.toString("base64"), y: 0, size: w }) } catch (e) { err = e }
+  assert.ok(err)
+  assert.equal(err.code, "captcha_broken", "参数异常要带 code，调用方能区分站点异常与答错")
+})

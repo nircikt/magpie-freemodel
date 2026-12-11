@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.25 — 2026-12-12（第二十四轮自检：缺 PLTE 产黑图 + verify HTTP 错误烧尝试 + 参数异常无码）
+
+深审 captcha.mjs（拼图求解/拟人轨迹/提交循环）与 png.mjs（手写解码器），查出 **3 个问题（1 中高 2 中）**。单测 92 → 95。
+
+- **HA（中高）调色板 PNG 缺 PLTE 时静默产出纯黑图**：
+  colorType 3 且 palette 为 null 时旧代码走 `palette ? ... : 0` 分支，所有像素填黑 → 拼图梯度全零 →
+  算出错误 x 去撞验证，白耗尝试次数（站点错 10 次锁 5 分钟）。修复：解码时直接报「缺 PLTE 块，图已损坏」。
+- **HB（中）/captcha/verify 的 HTTP 500/419/403 被当成「答错」继续循环**：
+  旧代码只看 `body.ok`，HTTP 层失败时 body 为空 → 不 ok → 继续下一轮，4 轮全打在同一处，
+  直接烧掉站点尝试次数。修复：419/403/5xx 立即抛 `captcha_submit_failed` 并停止，不再重试。
+- **HC（中）拼图参数异常抛的错没有 code**：
+  `图宽 ≤ 块尺寸` 时抛裸 Error，调用方无法区分「站点响应异常」与「解错了」，只会当普通失败重试。
+  修复：带 `code: "captcha_broken"`。
+
+### 回归测试（新增 3 条）
+
+HA：手造 colorType 3 无 PLTE 的 PNG → decodePng 必须抛错（不得返回黑图）。
+HB：verify 回 419 → 抛 captcha_submit_failed，且 /captcha/new 只被调用 1 次（不烧 4 轮）。
+HC：size == 图宽 → 抛错且 code 为 captcha_broken。
+
+单测 95 通过 / 自检 32 通过。
 ## 0.4.24 — 2026-12-12（第二十三轮自检：重包流保留 content-length + 403 Telegram 码漏翻）
 
 深审 relay.mjs 全部 922 行（SSE 看门狗 / 并发闸门 / 降级链 / 错误映射），查出 **2 个问题（2 中）**。单测 90 → 92。
@@ -821,6 +842,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

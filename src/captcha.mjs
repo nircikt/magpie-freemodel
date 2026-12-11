@@ -55,7 +55,10 @@ export function solvePuzzle({ bgB64, y, size }) {
   // size >= 图宽时循环一次都不跑，会静默返回 x=0 去撞验证、白白消耗尝试次数
   // （站点错 10 次锁 5 分钟）。宁可明确报错。
   if (maxX <= 1) {
-    throw new Error(`拼图参数不合理：图宽 ${bg.width}，块尺寸 ${size}，没有可滑动区间（站点响应异常）`)
+    // 带上 code：调用方要能区分「站点响应异常」与「解错了」，否则只会被当成普通失败重试
+    const err = new Error(`拼图参数不合理：图宽 ${bg.width}，块尺寸 ${size}，没有可滑动区间（站点响应异常）`)
+    err.code = "captcha_broken"
+    throw err
   }
 
   let bestScore = -Infinity
@@ -108,6 +111,13 @@ export async function solveCaptcha({ request, referer, attempts = 4, rand = Math
       json: { id: d.id, x, trail: humanTrail(x, 16, rand) },
       headers: { Accept: "application/json", Origin: "https://freemodel.in", Referer: referer },
     })
+    // HTTP 层失败（419 CSRF / 500 / 403）不是「答错」：旧代码把它当空 body 继续循环，
+    // 4 轮全打在同一处 → 白白消耗站点尝试次数，可能直接撞上「错 10 次锁 5 分钟」。
+    if (v.status >= 500 || v.status === 419 || v.status === 403) {
+      const err = new Error(`提交验证码失败：HTTP ${v.status}（${String(v.text ?? "").slice(0, 120) || "无响应体"}），不是答错，已停止重试`)
+      err.code = "captcha_submit_failed"
+      throw err
+    }
     const body = v.json || {}
     if (body.ok && body.token) return { token: String(body.token), x }
     // 会话已失效时继续重试拼图只是白耗尝试次数：verify 的 error 文案若指向会话，

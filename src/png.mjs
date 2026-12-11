@@ -54,6 +54,9 @@ export function decodePng(buffer) {
 
   const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[colorType]
   if (!channels) throw new Error(`不支持 color type ${colorType}`)
+  // 调色板图缺 PLTE 时旧代码把所有像素填黑（palette 为 null 分支），产出一张纯黑图 →
+  // 拼图算出错误 x 去撞验证，白耗尝试次数（站点错 10 次锁 5 分钟）。宁可明确报错。
+  if (colorType === 3 && !palette) throw new Error("PNG 是调色板图但缺 PLTE 块，图已损坏")
 
   // IHDR 的尺寸是**服务端给的**，不能直接拿来分配内存：
   // 65535×65535 的 RGBA 就是 17 GB，一张损坏/恶意的图就能打爆宿主。
