@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.4.14 — 2026-12-11（第十三轮自检：实时目录把工具/视觉能力全关）
+
+本轮深审 context.mjs 的模型映射，对真实上游逐字段核对，查出 **1 个高功能缺陷**。单测 63 → 66。
+
+- **BF（高）实时目录把所有模型的 tool_call / vision / reasoning 全判 false**：
+  实测上游 `/v1/models` 只回 `{id,object,created,owned_by,name}`，**没有** capabilities /
+  input_modalities / context_window。而 `modelEntryFromApi` 原来照搬空数组：
+  `caps.includes("tools")` → false、`mods=["text"]` → 无 image。
+  实时目录是**正常路径**（catalog 成功时 provider.models 走它），后果是宿主
+  **不给这些模型发 tools**（agent 无法用工具）、**不发图**（即便视觉模型）——功能全废。
+  静态兜底表（modelEntry）本来是对的，所以离线兜底时正常、一旦上游目录可用反而坏，极隐蔽。
+  修复：上游显式给了能力字段就用上游；没给就用静态实测表按 id 兜底
+  （tool_call/reasoning=true、vision 按实测表、astra 带上 1.5× 倍率）；
+  未知模型保守默认 tool_call=true 但不臆造视觉。context 缺失仍兜底 128K。
+
+### 修复前后对照（真实上游 /v1/models 映射）
+
+| 模型 | 修复前 tool_call/attachment | 修复后 |
+|---|---|---|
+| gpt-6.2-astra | false / false | **true / true** |
+| claude-haiku-5.5 | false / false | **true / true** |
+| glm-5.3-flash | false / false | **true / false**（实测纯文本）|
+| deepseek-v4.1-flash-1017 | false / false | **true / true** |
+| grok-4.7 | false / false | **true / true** |
+
+链路确认：index.mjs `provider.models` → `catalog.read` → `modelEntryFromApi`（relay 883），修复直达生产。
+
+### 回归测试（新增 3 条）
+
+上游只回 id/name 时五个模型 tool_call 全 true、视觉与静态表一致、astra 带 1.5×；
+上游显式给 capabilities 时以上游为准（含显式 image 覆盖静态纯文本）；
+未知模型 tool_call=true 但不臆造视觉、空 id 返回 null。
+
+单测 66 通过 / 自检 32 通过。
 ## 0.4.13 — 2026-12-11（第十二轮自检：账本并发丢失更新）
 
 第十一轮把单次落盘做成原子写，但**原子 rename 只防写坏、不防丢失更新**：
@@ -562,6 +596,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

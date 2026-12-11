@@ -91,31 +91,49 @@ export function modelsForConfig() {
 
 export const modelsForProvider = modelsForConfig
 
+// 静态实测表按 id 索引：上游 /v1/models 不带能力字段时用它兜底
+const FREE_BY_ID = new Map(FREE_MODELS.map((m) => [m.id, m]))
+
 // 把 /v1/models 的原始条目映射成 magpie 模型条目
 export function modelEntryFromApi(m) {
   const id = String(m?.id ?? "").trim()
   if (!id) return null
-  const caps = Array.isArray(m?.capabilities) ? m.capabilities : []
-  const mods = Array.isArray(m?.input_modalities) ? m.input_modalities : ["text"]
+  const known = FREE_BY_ID.get(id)
+  // 实测（2026-12-11）：上游 /v1/models 只回 {id,object,created,owned_by,name}，
+  // 没有 capabilities / input_modalities / context_window。若照搬空数组，会把
+  // tool_call / vision / reasoning 全判 false——而实时目录是正常路径（catalog 成功时），
+  // 等于宿主不给这些模型发 tools、不发图，功能全废。
+  // 正解：上游显��给了就用上游；没给就用静态实测表兜底（未知模型保守默认）。
+  const hasCaps = Array.isArray(m?.capabilities)
+  const hasMods = Array.isArray(m?.input_modalities)
+  const caps = hasCaps ? m.capabilities : []
+  const mods = hasMods
+    ? m.input_modalities
+    : known
+      ? (known.vision !== false ? ["text", "image"] : ["text"])
+      : ["text"]
+  const toolcall = hasCaps ? caps.includes("tools") : true
+  const reasoning = hasCaps ? caps.includes("reasoning") : true
   const ctx = contextOf(m?.context_window)
   const seesImage = mods.includes("image")
   const seesFile = seesImage || mods.includes("pdf")
   return {
     id,
-    name: String(m?.name || id),
+    name: String(m?.name || known?.name || id),
     api: { id, url: BASE, npm: SDK },
     status: "active",
     description: typeof m?.description === "string" ? m.description : undefined,
     free: true,
+    ...(known?.rate ? { rate: known.rate } : {}),
     limit: { context: ctx, output: 32_768 },
-    tool_call: caps.includes("tools"),
-    toolcall: caps.includes("tools"),
+    tool_call: toolcall,
+    toolcall,
     attachment: seesFile,
     modalities: { input: mods, output: ["text"] },
     capabilities: {
       temperature: true,
-      reasoning: caps.includes("reasoning"),
-      toolcall: caps.includes("tools"),
+      reasoning,
+      toolcall,
       attachment: seesFile,
       input: {
         text: mods.includes("text"),

@@ -1361,3 +1361,42 @@ test("陈旧目录锁（>30s）会被清理，不会永久卡死后续落盘", a
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+// ===== 第十三轮：实时目录能力映射（BF）=====
+test("modelEntryFromApi 上游只回 id/name 时用静态实测表兜底，tool_call 不得为 false", async () => {
+  const { modelEntryFromApi, FREE_MODELS } = await import("../src/context.mjs")
+  // 复刻真实上游形状：只有 id/object/created/owned_by/name，无能力字段
+  for (const def of FREE_MODELS) {
+    const e = modelEntryFromApi({ id: def.id, object: "model", created: 0, owned_by: "freemodel", name: def.name })
+    assert.equal(e.tool_call, true, `${def.id} 实时目录必须 tool_call=true（否则宿主不发 tools）`)
+    assert.equal(e.toolcall, true)
+    assert.equal(e.capabilities.toolcall, true)
+    assert.equal(e.attachment, def.vision !== false, `${def.id} 视觉能力须与静态实测表一致`)
+    assert.equal(e.capabilities.input.image, def.vision !== false)
+    assert.equal(e.limit.context, 128000, "context 缺失时兜底免费档硬限")
+  }
+  // astra 的 1.5× 计费倍率要从静态表带过来
+  const astra = modelEntryFromApi({ id: "gpt-6.2-astra", name: "GPT-6.2 Astra" })
+  assert.equal(astra.rate, "1.5×")
+})
+
+test("modelEntryFromApi 上游显式给了 capabilities 时以上游为准", async () => {
+  const { modelEntryFromApi } = await import("../src/context.mjs")
+  const noTools = modelEntryFromApi({ id: "gpt-6.2-astra", capabilities: ["reasoning"], input_modalities: ["text"] })
+  assert.equal(noTools.tool_call, false, "上游明确无 tools 时应尊重上游")
+  assert.equal(noTools.capabilities.reasoning, true)
+  assert.equal(noTools.attachment, false)
+  const withTools = modelEntryFromApi({ id: "glm-5.3-flash", capabilities: ["tools", "reasoning"], input_modalities: ["text", "image"] })
+  assert.equal(withTools.tool_call, true)
+  assert.equal(withTools.attachment, true, "上游显式给 image 时即便静态表是纯文本也尊重上游")
+})
+
+test("modelEntryFromApi 未知模型保守默认：tool_call=true 但不臆造视觉", async () => {
+  const { modelEntryFromApi } = await import("../src/context.mjs")
+  const e = modelEntryFromApi({ id: "some-new-model", name: "New" })
+  assert.equal(e.tool_call, true, "未知免费模型默认支持 tools，保证 agent 可用")
+  assert.equal(e.attachment, false, "未知模型不臆造视觉，避免往纯文本模型发图")
+  assert.equal(e.limit.context, 128000)
+  assert.equal(modelEntryFromApi({ id: "" }), null)
+  assert.equal(modelEntryFromApi({}), null)
+})
