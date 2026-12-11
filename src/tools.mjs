@@ -6,9 +6,9 @@
 // 重要：`fm_` 密钥只能调 /v1；额度 / 用量 / 邀请 / Key 管理都要 Laravel 会话（cookies），
 // 所以用「密钥」方式登录的账号在这些工具里会拿到 needsSession 提示，而不是假装成功。
 
-import { readFileSync, mkdirSync, writeFileSync } from "node:fs"
+import { readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, dirname } from "node:path"
 
 import { PROVIDER, FREE_LIMITS, FREE_MODELS, ORIGIN, TELEGRAM_BOT } from "./context.mjs"
 import { sessionClient } from "./client.mjs"
@@ -174,6 +174,10 @@ export async function unlockInfo({ fetchImpl = globalThis.fetch, store = readSto
 }
 
 export async function usageInfo({ range = "7d", fetchImpl = globalThis.fetch, store = readStore() } = {}) {
+  // 站点只支持 7d|30d；别的值直接给可读错误，不浪费一次上游往返再拿回模糊报错
+  if (range !== "7d" && range !== "30d") {
+    return { ok: false, error: `range 只支持 "7d" 或 "30d"，收到：${String(range).slice(0, 24)}` }
+  }
   const auth = storedAuth(store)
   if (!auth) return { ok: false, error: "未登录 FreeModel" }
   if (!hasSession(auth)) return { ok: false, needsSession: true, error: NO_SESSION_HINT }
@@ -276,7 +280,18 @@ export async function registerMany({
   fetchImpl = globalThis.fetch,
   perCall = 3,
   budgetMs = 45_000,
+  // 可注入以便单测：默认走真实注册与真实账本路径，生产行为不变
+  registerImpl = registerAccount,
+  accountsPath = ACCOUNTS_PATH,
 } = {}) {
+  // 非法入参不能静默变成空结果：调用方（含直调本函数的脚本）拿到的必须是可读错误
+  if (!Array.isArray(accounts)) {
+    return {
+      ok: false,
+      error: 'accounts 必须是数组，例如 [{"email":"…","password":"…"}]（可选 name）',
+      results: [], registered: 0, processed: 0, remaining: 0, nextOffset: null,
+    }
+  }
   const start = Number.isInteger(offset) && offset > 0 ? offset : 0
   const slice = accounts.slice(start, start + perCall)
   const deadline = Date.now() + budgetMs
@@ -295,7 +310,7 @@ export async function registerMany({
       continue
     }
     try {
-      const auth = await registerAccount({ name: item.name ?? "FreeModel User", email, password, fetchImpl })
+      const auth = await registerImpl({ name: item.name ?? "FreeModel User", email, password, fetchImpl })
       const rec = {
         email,
         password,
@@ -316,20 +331,31 @@ export async function registerMany({
       results.push({ email, ok: false, error: String(error?.message ?? error), code: error?.code ?? null })
     }
   }
+  // 落盘失败必须让用户知道：新注册账号的完整 key 只存在这份文件里，
+  // 静默吞掉写失败 = key 永久丢失且用户不知情（原来这里 catch 后什么都不说）。
+  let saveError = null
   if (saved.length > 0) {
+    const tmp = `${accountsPath}.tmp-${Date.now()}`
     try {
       let prev = []
       try {
-        prev = JSON.parse(readFileSync(ACCOUNTS_PATH, "utf8"))
+        prev = JSON.parse(readFileSync(accountsPath, "utf8"))
       } catch {
         prev = []
       }
       const all = Array.isArray(prev) ? prev.concat(saved) : saved
-      mkdirSync(join(CONFIG_HOME, "magpie"), { recursive: true })
-      writeFileSync(ACCOUNTS_PATH, JSON.stringify(all, null, 2), "utf8")
-    } catch {
-      // 落盘失败不影响返回
+      mkdirSync(dirname(accountsPath), { recursive: true })
+      // 原子写：先写临时文件再 rename。直接 writeFileSync 是「截断后写入」，
+      // 写一半崩溃会把整份账本（含历史所有账号的 key）截成半截 JSON。
+      writeFileSync(tmp, JSON.stringify(all, null, 2), "utf8")
+      renameSync(tmp, accountsPath)
+    } catch (error) {
+      saveError = String(error?.message ?? error)
+      try { unlinkSync(tmp) } catch { /* 临时文件可能根本没写出来 */ }
     }
+  }
+  if (saveError) {
+    for (const r of results) if (r.ok) r.keySaved = false
   }
   const done = start + results.length
   const remaining = Math.max(0, accounts.length - done)
@@ -344,6 +370,13 @@ export async function registerMany({
     hint: remaining > 0
       ? `还剩 ${remaining} 个未注册：再调一次并在 offset 里填 ${done}（每次最多 ${perCall} 个，宿主工具限时 55 秒）`
       : undefined,
-    accountsFile: ACCOUNTS_PATH,
+    accountsFile: accountsPath,
+    // 注册成功但没写进文件 = key 只在上游存在，本机 nowhere。必须显著告知。
+    savedToFile: saveError ? false : saved.length > 0,
+    saveError,
+    saveWarning: saveError
+      ? `⚠️ ${saved.length} 个账号已注册成功，但密钥写入 ${accountsPath} 失败（${saveError}）。` +
+        "完整 key 未落盘将无法找回：请排除磁盘/权限问题后，到 freemodel.in 仪表盘重新查看或轮换这些账号的 Key。"
+      : null,
   }
 }

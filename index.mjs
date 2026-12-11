@@ -220,7 +220,11 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
           additionalProperties: false,
         },
         async execute(args = {}, ctx2 = {}) {
-          const list = Array.isArray(args?.accounts) ? args.accounts : []
+          // 非法/空 accounts 原来被静默转成 []，返回一堆 0 没有任何解释——给可读错误
+          if (!Array.isArray(args?.accounts) || args.accounts.length === 0) {
+            return { ok: false, error: 'accounts 必须是非空数组：[{"email":"…","password":"…"}]（可选 name），单次最多 3 个' }
+          }
+          const list = args.accounts
           const offset = Number.isInteger(args?.offset) && args.offset > 0 ? args.offset : 0
           const result = await registerMany({
             accounts: list,

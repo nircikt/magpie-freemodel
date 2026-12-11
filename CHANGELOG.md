@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.12 — 2026-12-11（第十一轮自检：register 落盘可靠性 + 参数防护 + 上游漂移复测）
+
+距上轮 19.5 小时，先复测上游：`/v1/models` 仍 5 个、与静态表完全一致，无漂移。
+本轮审工具面的**边界输入与失败路径**，查出 **4 个问题**（1 高 2 中 1 低）。单测 55 → 60。
+
+- **BB（高）register 落盘失败被静默吞掉 = 新账号 key 永久丢失**：
+  原 `catch { /* 落盘失败不影响返回 */ }`。新注册账号的完整 key **只**存在
+  `freemodel-accounts.json`，写失败（磁盘满/权限）时 key 在上游已生成、本机却无处可寻，
+  而返回里只字不提。且原来直接 `writeFileSync` 是「截断后写入」，写一半崩溃会把
+  **整份账本（含历史所有账号的 key）**截成半截 JSON。
+  修复：① 原子写（先写 `.tmp-<ts>` 再 `renameSync`）；② 失败时返回
+  `savedToFile:false / saveError / saveWarning`，并给每条成功结果标 `keySaved:false`，
+  显著告知用户去仪表盘找回/轮换 Key。为可测性给 `registerMany` 加 `registerImpl`/`accountsPath`
+  两个注入参数（默认值不变，生产行为不变）。
+- **BC（中）非法 accounts 静默变空结果**：`index.mjs` 把非数组 `accounts` 转成 `[]`，
+  返回一堆 0 无任何解释；`registerMany` 直调时非数组更会 `accounts.slice` 抛裸 TypeError。
+  修复：两层都给可读错误（`accounts 必须是非空数组…`）。
+- **BD（低）usageInfo 的 range 无白名单**：站点只支持 `7d|30d`，别的值原来要打一次上游
+  再拿回模糊报错。改为本地直接给可读错误，省一次往返。
+- **AW（低）AGENTS.md 目录说明仍写「三种登录入口」**：实际 4 种（0.4.x 早已加浏览器授权）。
+  与 README 第十轮同类漂移，已同步为「四种」。
+
+### 回归测试（新增 5 条，均用临时目录隔离，不触碰真实账本）
+
+非法 accounts 可读错误 / 落盘失败显著告知+keySaved:false / 原子追加保留历史+合法 JSON+无 .tmp 残骸 /
+非法 range 不打上游 / register 工具非法入参可读错误。
+实测确认真实 `freemodel-accounts.json` 完好（1 条）、magpie 配置目录无 `.tmp` 残骸。
+
+单测 60 通过 / 自检 32 通过。
 ## 0.4.11 — 2026-12-11（第十轮自检：README 与代码的一致性）
 
 src、交付自检脚本、验证脚本九轮下来都已过审，这轮审**从未动过的 README**。
@@ -506,6 +535,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

@@ -14,7 +14,7 @@ src/png.mjs            手写 PNG 解码（无依赖，只服务拼图验证码�
 src/captcha.mjs        拼图求解 + 拟人轨迹
 src/http.mjs           Cookie Jar、表单/JSON 请求、HTML 里抠 token/key/TG 深链/邀请链接
 src/client.mjs         会话客户端：login/register/dashboardKey/telegramStatus/usage/referral/claim/models/validateKey
-src/auth.mjs           三种登录入口 + 登录态归一化（keyOf/emailOf/cookiesOf/uidOf/telegramLink）
+src/auth.mjs           四种登录入口 + 登录态归一化（keyOf/emailOf/cookiesOf/uidOf/telegramLink）
 src/relay.mjs          /v1 反代 + 模型目录缓存 + 错误翻译
 src/usage.mjs          额度与按天用量 -> magpie usage windows
 src/checkin.mjs        签到 hook（不造假：只回读额度/解锁状态）

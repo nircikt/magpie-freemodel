@@ -1199,3 +1199,88 @@ test("降级与 empty_answer 重试都保留 stream_options.include_usage", asyn
     assert.deepEqual(b.stream_options, { include_usage: true }, `第 ${i + 1} 发必须仍带 include_usage`)
   }
 })
+
+// ===== 第十一轮：register 落盘可靠性 + 参数防护 =====
+test("registerMany 非法 accounts 给可读错误而非静默空结果", async () => {
+  for (const bad of [null, "x", { email: "a@b.c" }, 42]) {
+    const out = await registerMany({ accounts: bad })
+    assert.equal(out.ok, false)
+    assert.match(out.error, /accounts 必须是数组/, `入参 ${JSON.stringify(bad)} 应报可读错误`)
+  }
+})
+
+test("registerMany 落盘失败必须显著告知（key 丢失风险），且每条成功结果标 keySaved:false", async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "fm-regfail-"))
+  try {
+    // 让 accountsPath 的父路径是一个「文件」→ mkdirSync 必失败 → 触发 saveError
+    const blocker = join(dir, "blocker")
+    writeFileSync(blocker, "i am a file, not a dir")
+    const accountsPath = join(blocker, "sub", "accounts.json")
+    const fakeAuth = { key: "fm_" + "b".repeat(40), metadata: { tgVerifyUrl: "" } }
+    const out = await registerMany({
+      accounts: [{ email: "u1@example.com", password: "p1" }],
+      registerImpl: async () => fakeAuth,
+      accountsPath,
+      fetchImpl: async () => { throw new Error("no network") },
+    })
+    assert.equal(out.registered, 1, "注册本身应成功")
+    assert.equal(out.savedToFile, false, "落盘失败必须如实报告")
+    assert.ok(out.saveError, "必须带 saveError")
+    assert.match(out.saveWarning, /密钥写入.*失败/, "必须给用户显著警告")
+    assert.equal(out.results[0].keySaved, false, "成功结果要标 keySaved:false")
+    assert.ok(!out.results[0].key.includes("b".repeat(20)), "返回里不得出现完整 key")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("registerMany 原子追加：保留历史账号、文件是合法 JSON、不留 .tmp 残骸", async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "fm-regok-"))
+  try {
+    const accountsPath = join(dir, "accounts.json")
+    const prev = [{ email: "old@example.com", apiKey: "fm_" + "a".repeat(40) }]
+    writeFileSync(accountsPath, JSON.stringify(prev, null, 2))
+    const fakeAuth = { key: "fm_" + "c".repeat(40), metadata: { tgVerifyUrl: "https://t.me/x" } }
+    const out = await registerMany({
+      accounts: [{ email: "new@example.com", password: "p" }],
+      registerImpl: async () => fakeAuth,
+      accountsPath,
+      fetchImpl: async () => { throw new Error("no network") },
+    })
+    assert.equal(out.savedToFile, true)
+    assert.equal(out.saveError, null)
+    const all = JSON.parse(readFileSync(accountsPath, "utf8"))
+    assert.equal(all.length, 2, "历史账号必须保留（追加而非覆盖）")
+    assert.equal(all[0].email, "old@example.com")
+    assert.equal(all[1].email, "new@example.com")
+    assert.equal(readdirSync(dir).filter((f) => f.includes(".tmp")).length, 0, "不得留临时文件残骸")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("usageInfo 非法 range 直接给可读错误，不打上游", async () => {
+  const out = await usageInfo({
+    range: "90d",
+    store: { freemodel: { key: "fm_" + "d".repeat(40), metadata: {} } },
+    fetchImpl: async () => { throw new Error("不应发生网络请求") },
+  })
+  assert.equal(out.ok, false)
+  assert.match(out.error, /range 只支持/)
+})
+
+test("register 工具对非法/空 accounts 给可读错误（不再静默返回一堆 0）", async () => {
+  const mod = await import("../index.mjs")
+  const plugin = await mod.default({}, {})
+  for (const args of [{}, { accounts: [] }, { accounts: "x" }, { accounts: { email: "a@b.c" } }]) {
+    const out = await plugin.tool.register.execute(args, {})
+    assert.equal(out.ok, false)
+    assert.match(out.error, /accounts 必须是非空数组/)
+  }
+})
