@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.24 — 2026-12-12（第二十三轮自检：重包流保留 content-length + 403 Telegram 码漏翻）
+
+深审 relay.mjs 全部 922 行（SSE 看门狗 / 并发闸门 / 降级链 / 错误映射），查出 **2 个问题（2 中）**。单测 90 → 92。
+
+- **GA（中）重包 body 后仍保留上游 content-length/transfer-encoding**：
+  withIdleWatchdog 与 prependNotice 都用 `new Response(stream, { headers: res.headers })` 重建响应，
+  而两者都会往流里**插入**新帧（看门狗错误帧 / 降级说明帧）。上游一旦带 content-length，
+  字节数已变而长度头没变 → 客户端按旧长度截断或直接报错。修复：新增 rewrapHeaders()，
+  两处重建都删 content-length 与 transfer-encoding（§4 U2 同类：读/改 body 重建 Response 必删这类头）。
+- **GC（中）403 的 Telegram 码只写在 message 里时漏翻**：
+  旧代码只认 `error.code === "telegram_verification_required"`；上游把码只写进 message（code 为 null）时
+  403 被原样透传，宿主当「模型级不支持」搁置该模型，用户只看到莫名不可用。修复：code 或 message 命中都翻成
+  429 + retry_after 60 + unlock 深链提示。
+
+### 回归测试（新增 2 条）
+
+GA：上游带 content-length 的 SSE → 响应无 content-length/transfer-encoding，正文仍完整含 [DONE]。
+GC：403 + code:null + message 含 telegram_verification_required → 429 + Retry-After + unlock 文案。
+
+单测 92 通过 / 自检 32 通过。
 ## 0.4.23 — 2026-12-12（第二十二轮自检：空数组关能力 + usage 会话失效口径）
 
 深审 context.mjs 模型条目映射 + client.mjs 会话客户端，查出 **2 个问题（1 中 1 低）**。单测 88 → 90。
@@ -801,6 +821,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

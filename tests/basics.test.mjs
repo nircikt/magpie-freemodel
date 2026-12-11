@@ -1863,3 +1863,46 @@ test("client.usage 会话失效 302 报 session_required（FB）", async () => {
   assert.ok(err, "302 跳登录必须抛错")
   assert.equal(err.code, "session_required", "应报 session_required 而非 upstream_error，usageInfo 才能给 needsSession")
 })
+
+// ===== 第二十三轮：重包流保留上游 content-length（GA）+ 403 Telegram 码只在 message 里漏翻（GC）=====
+test("relay 重包 SSE 流后删除上游 content-length（GA）", async () => {
+  const sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_" + "h".repeat(40), metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    fetchImpl: async () => new Response(sse, {
+      status: 200,
+      headers: { "content-type": "text/event-stream", "content-length": String(sse.length) },
+    }),
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "claude-haiku-5.5", stream: true, messages: [] }),
+  })
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("content-length"), null, "重包后不得保留上游 content-length（会截断）")
+  assert.equal(res.headers.get("transfer-encoding"), null)
+  const body = await res.text()
+  assert.match(body, /\[DONE\]/, "SSE 正文仍完整透传")
+})
+
+test("relay 403 的 Telegram 码只写在 message 里也翻译成 unlock 提示（GC）", async () => {
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_" + "i".repeat(40), metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    fetchImpl: async () => new Response(JSON.stringify({
+      error: { code: null, message: "telegram_verification_required: verify your telegram to unlock free tokens" },
+    }), { status: 403, headers: { "content-type": "application/json" } }),
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "claude-haiku-5.5", messages: [] }),
+  })
+  assert.equal(res.status, 429, "应翻成 429+retry_after 而不是原样 403（403 会被宿主当模型不支持搁置）")
+  assert.ok(res.headers.get("retry-after"), "429 必须带 Retry-After")
+  const j = await res.json()
+  assert.equal(j.error.code, "telegram_verification_required")
+  assert.match(j.error.message, /unlock/)
+})

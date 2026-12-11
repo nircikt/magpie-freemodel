@@ -47,6 +47,16 @@ function jsonResponse(status, payload, headers = {}) {
   })
 }
 
+// 重包 body 时必须去掉上游的长度/传输编码头：注入降级说明帧或看门狗错误帧后字节数已变，
+// 保留 content-length 会让客户端按旧长度截断（或直接报错），transfer-encoding 同理会自相矛盾。
+// dsh-plugin-dev §4：任何读/改 body 后重建 Response 的路径都要删这类头。
+function rewrapHeaders(res) {
+  const h = new Headers(res.headers)
+  h.delete("content-length")
+  h.delete("transfer-encoding")
+  return h
+}
+
 export function errorResponse(status, code, message, extra = {}) {
   // Retry-After 必须是**响应头**，不能只塞 body：宿主按头排退避，
   // 缺头时它走自己的指数退避（实测正是 6 次重试拖到 60 秒的土壤）。
@@ -174,7 +184,7 @@ function withIdleWatchdog(res, idleMs, model) {
       }
     },
   })
-  return new Response(stream, { status: res.status, headers: res.headers })
+  return new Response(stream, { status: res.status, headers: rewrapHeaders(res) })
 }
 
 // 把一个 Response 的 body 包一层：body 读完/取消/异常时释放并发闸门名额。
@@ -355,7 +365,7 @@ function prependNotice(res, notice) {
       }
     },
   })
-  return new Response(stream, { status: res.status, headers: res.headers })
+  return new Response(stream, { status: res.status, headers: rewrapHeaders(res) })
 }
 
 // 非流式降级也要告知：把说明并入正文，否则用户不知道换了模型
@@ -825,7 +835,11 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         return errorResponse(401, CODES.sessionExpired, `FreeModel 不认这个 Key（可能被吊销/轮换）：${message}`)
       }
 
-      if (res.status === 403 && code === CODES.telegramRequired) {
+      // 上游有时只把码写在 message 里（error.code 为 null），只认 code 会漏翻：
+      // 403 原样透出去会被宿主当「模型级不支持」搁置该模型，用户看到的是莫名其妙的不可用。
+      const telegramRequired = code === CODES.telegramRequired
+        || /telegram[_ ]?verification[_ ]?required|verify (your )?telegram|telegram verification/i.test(message)
+      if (res.status === 403 && telegramRequired) {
         return errorResponse(
           429,
           CODES.telegramRequired,
