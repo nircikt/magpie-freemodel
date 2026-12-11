@@ -1441,3 +1441,34 @@ test("checkin 瞬时失败与未验证都标 signIn:kept，未登录才 expired"
   const r4 = await hookFail(async () => ({ metadata: {} }))
   assert.equal(r4.signIn, "expired")
 })
+
+// ===== 第十五轮：已验证但额度读不到的诚实窗口（BM）+ catalog UA 版本一致（BN）=====
+test("buildUsage 已验证但 tg 失败且无 meta allowance 时不静默返回空窗口", async () => {
+  const { buildUsage } = await import("../src/usage.mjs")
+  const auth = { key: "fm_" + "d".repeat(40), metadata: { tgVerified: true } } // 无 tokensAllowance
+  const u = buildUsage({ auth, tg: null, series: null, tgFailed: true })
+  assert.ok(u.windows.length > 0, "不得静默空窗口")
+  assert.ok(u.windows.some((w) => /状态读取失败/.test(w.name)), "应如实报读取失败")
+  // tg 成功带 allowance 时仍出真实窗口
+  const ok = buildUsage({ auth, tg: { verified: true, tokens_allowance: 1000000, tokens_used: 161 }, series: null, tgFailed: false })
+  assert.ok(ok.windows.some((w) => w.limit === 1000000 && w.amount === 161))
+})
+
+test("catalog 拉 /v1/models 的 user-agent 用真实插件版本，不再硬编码 0.3", async () => {
+  const { createCatalog } = await import("../src/relay.mjs")
+  const { readFileSync } = await import("node:fs")
+  const { fileURLToPath } = await import("node:url")
+  const { dirname, join } = await import("node:path")
+  const root = dirname(dirname(fileURLToPath(import.meta.url)))
+  const ver = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version
+  let ua = null
+  const catalog = createCatalog({
+    fetchImpl: async (_url, init) => {
+      ua = init?.headers?.["user-agent"]
+      return new Response(JSON.stringify({ data: [{ id: "glm-5.3-flash", name: "GLM" }] }), { status: 200, headers: { "content-type": "application/json" } })
+    },
+  })
+  await catalog.read("fm_" + "e".repeat(40))
+  assert.equal(ua, `magpie-freemodel/${ver}`, "catalog UA 必须与插件版本一致")
+  assert.notEqual(ua, "magpie-freemodel/0.3")
+})

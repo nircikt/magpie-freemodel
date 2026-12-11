@@ -870,7 +870,7 @@ export function createCatalog({ fetchImpl = globalThis.fetch, ttlMs = 10 * 60_00
   async function load(key) {
     try {
       const res = await fetchImpl(`${BASE}/models`, {
-        headers: { authorization: `Bearer ${key}`, accept: "application/json", "user-agent": "magpie-freemodel/0.3" },
+        headers: { authorization: `Bearer ${key}`, accept: "application/json", "user-agent": `magpie-freemodel/${PLUGIN_VERSION}` },
       })
       if (!res.ok) {
         cache = { ...cache, at: now(), key, failed: true }

@@ -1,6 +1,6 @@
 {
   "name": "@nircikt/magpie-freemodel",
-  "version": "0.4.15",
+  "version": "0.4.16",
   "description": "FreeModel（nircikt 版）：把 freemodel.in 接进 magpie —— 邮箱密码登录（自动解拼图）、自动注册、fm_ 密钥直连、1M 免费额度/TG 解锁状态、用量与日志、邀请返利（referral claim）、API Key 管理，全部集成在一个插件里；模型走 OpenAI 兼容反代。",
   "type": "module",
   "main": "./index.mjs",
@@ -57,6 +57,7 @@
     "url": "https://github.com/nircikt/magpie-freemodel/issues"
   }
 }
+
 
 
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.16 — 2026-12-11（第十五轮自检：已验证额度读不到的静默空窗 + catalog UA 版本漂移）
+
+深审 relay 错误映射尾段与 catalog、usage 边界，查出 **2 个中问题**。单测 68 → 70。
+
+- **BM（中）buildUsage 已验证但额度读不到时静默返回空窗口**：
+  上轮生产探针实证 `windows: []`——当 meta.tgVerified=true 但 telegramStatus 失败、
+  且 metadata 没有 tokensAllowance 时，allowance=0 → `verified && allowance>0` 不成立，
+  又因 verified=true 不走未解锁分支 → 一个窗口都不推，用户看不到任何额度信息。
+  修复：补 `else if (verified && tgFailed)` 分支，如实报���已解锁 1M/月，但本次额度数字暂时读取失败」。
+- **BN（中）catalog 拉 /v1/models 的 user-agent 仍硬编码 `magpie-freemodel/0.3`**：
+  第九轮把 relay 主请求的 UA 改成读 PLUGIN_VERSION，却漏了 createCatalog.load 这条（relay 873）。
+  同一插件两个出口报不同版本，站点侧日志/风控看到陈旧版本号。修复：改用 `magpie-freemodel/${PLUGIN_VERSION}`。
+
+### 回归测试（新增 2 条）
+
+buildUsage：已验证+tg 失败+无 meta allowance→读取失败窗口（非空）/ tg 成功带 allowance→真实窗口。
+catalog：stub fetchImpl 捕获 user-agent，断言等于 `magpie-freemodel/<package.json version>` 且非 0.3。
+
+单测 70 通过 / 自检 32 通过。
 ## 0.4.15 — 2026-12-11（第十四轮自检：额度状态诚实性 + checkin signIn 一致性）
 
 深审 usage.mjs / checkin.mjs（额度显示与签到 hook），查出 **2 个中问题**。单测 66 → 68。
@@ -618,6 +637,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

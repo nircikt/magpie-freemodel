@@ -48,6 +48,14 @@ export function buildUsage({ auth, tg, series, tgFailed = false } = {}) {
       unit: "tokens",
       display: "在 Telegram 里验证一次即解锁 1,000,000 tokens/月（工具 unlock 给深链）",
     })
+  } else if (verified && tgFailed) {
+    // 已验证但额度读不到（tg 失败且 meta 无 allowance）：别静默返回空窗口，
+    // 如实报「状态读取失败」，否则用户看不到任何额度信息（上轮生产探针实证 windows=[]）。
+    windows.push({
+      name: "免费额度（状态读取失败）",
+      unit: "tokens",
+      display: "已解锁 1M/月，但本次额度数字暂时读取失败；稍后重试，或用 status 查看",
+    })
   }
 
   // 「近 7 天」不放进 windows：宿主会把没有 used 的窗口渲染成 0%，
