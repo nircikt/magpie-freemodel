@@ -6,7 +6,7 @@
 // 重要：`fm_` 密钥只能调 /v1；额度 / 用量 / 邀请 / Key 管理都要 Laravel 会话（cookies），
 // 所以用「密钥」方式登录的账号在这些工具里会拿到 needsSession 提示，而不是假装成功。
 
-import { readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from "node:fs"
+import { readFileSync, mkdirSync, writeFileSync, renameSync, statSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, dirname } from "node:path"
 
@@ -17,6 +17,72 @@ import { cookiesOf, emailOf, keyOf, metaOf, registerAccount, telegramLink, uidOf
 export const CONFIG_HOME = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
 export const STORE_PATH = join(CONFIG_HOME, "magpie", "plugin-auth.json")
 export const ACCOUNTS_PATH = join(CONFIG_HOME, "magpie", "freemodel-accounts.json")
+
+// 账本写入串行化：进程内 promise 链 + 跨进程目录锁，杜绝两个 register 并发
+// 「读-改-写」互相覆盖（AGENTS.md 账本铁律）。原子 rename 只防写坏，不防丢失更新：
+// A 读 [old] 追加 a、B 同时读 [old] 追加 b，后写的会把先写的整条覆盖掉。
+let ledgerChain = Promise.resolve()
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+function acquireLedgerLock(lockPath, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      mkdirSync(lockPath) // mkdir 是原子的：成功即持锁
+      return true
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e
+      try {
+        const st = statSync(lockPath)
+        // 持锁进程崩溃会留下死锁；超 30s 视为陈旧，清掉重试
+        if (Date.now() - st.mtimeMs > 30_000) {
+          rmSync(lockPath, { recursive: true, force: true })
+          continue
+        }
+      } catch { /* 锁刚被别人释放，下轮再抢 */ }
+      if (Date.now() > deadline) return false // 超时则best-effort继续，绝不无限阻塞
+      sleepSync(40)
+    }
+  }
+}
+// 返回 null=成功，字符���=失败原因。读-合并-原子写全程在锁内。
+async function saveLedger(saved, accountsPath) {
+  const run = ledgerChain.then(async () => {
+    const lockPath = `${accountsPath}.lock`
+    let locked = false
+    try {
+      locked = acquireLedgerLock(lockPath)
+      let prev = []
+      try {
+        prev = JSON.parse(readFileSync(accountsPath, "utf8"))
+      } catch {
+        prev = []
+      }
+      const base = Array.isArray(prev) ? prev : []
+      const seen = new Set(base.map((r) => `${r.email}\u0000${r.apiKey}`))
+      const merged = base.slice()
+      for (const rec of saved) {
+        const id = `${rec.email}\u0000${rec.apiKey}`
+        if (!seen.has(id)) {
+          seen.add(id)
+          merged.push(rec)
+        }
+      }
+      mkdirSync(dirname(accountsPath), { recursive: true })
+      const tmp = `${accountsPath}.tmp-${Date.now()}-${process.pid}`
+      writeFileSync(tmp, JSON.stringify(merged, null, 2), "utf8")
+      renameSync(tmp, accountsPath)
+      return null
+    } catch (error) {
+      return String(error?.message ?? error)
+    } finally {
+      if (locked) {
+        try { rmSync(lockPath, { recursive: true, force: true }) } catch { /* ignore */ }
+      }
+    }
+  })
+  ledgerChain = run.catch(() => {})
+  return run
+}
 
 const NO_SESSION_HINT =
   "fm_ 密钥只能调模型；额度 / 用量 / 邀请 / Key 管理需要会话，请在 magpie 里用「邮箱 + 密码登录」再登录一次同一账号"
@@ -332,27 +398,10 @@ export async function registerMany({
     }
   }
   // 落盘失败必须让用户知道：新注册账号的完整 key 只存在这份文件里，
-  // 静默吞掉写失败 = key 永久丢失且用户不知情（原来这里 catch 后什么都不说）。
+  // 静默吞掉写失败 = key 永久丢失且用户不知情。串行+锁+去重合并见 saveLedger。
   let saveError = null
   if (saved.length > 0) {
-    const tmp = `${accountsPath}.tmp-${Date.now()}`
-    try {
-      let prev = []
-      try {
-        prev = JSON.parse(readFileSync(accountsPath, "utf8"))
-      } catch {
-        prev = []
-      }
-      const all = Array.isArray(prev) ? prev.concat(saved) : saved
-      mkdirSync(dirname(accountsPath), { recursive: true })
-      // 原子写：先写临时文件再 rename。直接 writeFileSync 是「截断后写入」，
-      // 写一半崩溃会把整份账本（含历史所有账号的 key）截成半截 JSON。
-      writeFileSync(tmp, JSON.stringify(all, null, 2), "utf8")
-      renameSync(tmp, accountsPath)
-    } catch (error) {
-      saveError = String(error?.message ?? error)
-      try { unlinkSync(tmp) } catch { /* 临时文件可能根本没写出来 */ }
-    }
+    saveError = await saveLedger(saved, accountsPath)
   }
   if (saveError) {
     for (const r of results) if (r.ok) r.keySaved = false

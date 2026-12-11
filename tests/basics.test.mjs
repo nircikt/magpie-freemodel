@@ -1284,3 +1284,80 @@ test("register 工具对非法/空 accounts 给可读错误（不再静默返回
     assert.match(out.error, /accounts 必须是非空数组/)
   }
 })
+
+// ===== 第十二轮：账本并发丢失更新（BE）=====
+test("两个 registerMany 并发写同一账本：四条账号全部保留（不丢失更新）", async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "fm-conc-"))
+  try {
+    const accountsPath = join(dir, "accounts.json")
+    const tick = () => new Promise((r) => setTimeout(r, 5))
+    const mk = (tag) => async ({ email }) => {
+      await tick() // 让两个调用在落盘前充分交错
+      return { key: "fm_" + tag.repeat(40), metadata: { tgVerifyUrl: "" } }
+    }
+    const [a, b] = await Promise.all([
+      registerMany({
+        accounts: [{ email: "a1@x.com", password: "p" }, { email: "a2@x.com", password: "p" }],
+        registerImpl: mk("a"), accountsPath, fetchImpl: async () => { throw new Error("no net") },
+      }),
+      registerMany({
+        accounts: [{ email: "b1@x.com", password: "p" }, { email: "b2@x.com", password: "p" }],
+        registerImpl: mk("b"), accountsPath, fetchImpl: async () => { throw new Error("no net") },
+      }),
+    ])
+    assert.equal(a.savedToFile, true)
+    assert.equal(b.savedToFile, true)
+    const all = JSON.parse(readFileSync(accountsPath, "utf8"))
+    const emails = all.map((r) => r.email).sort()
+    assert.deepEqual(emails, ["a1@x.com", "a2@x.com", "b1@x.com", "b2@x.com"], "并发不得互相覆盖")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("同一账号重复落盘按 email+apiKey 去重，不产生重复条目", async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "fm-dedup-"))
+  try {
+    const accountsPath = join(dir, "accounts.json")
+    const fake = { key: "fm_" + "e".repeat(40), metadata: {} }
+    const args = {
+      accounts: [{ email: "dup@x.com", password: "p" }],
+      registerImpl: async () => fake, accountsPath, fetchImpl: async () => { throw new Error("no net") },
+    }
+    await registerMany(args)
+    await registerMany(args)
+    const all = JSON.parse(readFileSync(accountsPath, "utf8"))
+    assert.equal(all.length, 1, "同 email+apiKey 只留一条")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("陈旧目录锁（>30s）会被清理，不会永久卡死后续落盘", async () => {
+  const { mkdtempSync, mkdirSync, utimesSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "fm-lock-"))
+  try {
+    const accountsPath = join(dir, "accounts.json")
+    const lockPath = `${accountsPath}.lock`
+    mkdirSync(lockPath)
+    const old = new Date(Date.now() - 60_000) // 伪装成 60s 前的死锁
+    utimesSync(lockPath, old, old)
+    const out = await registerMany({
+      accounts: [{ email: "stale@x.com", password: "p" }],
+      registerImpl: async () => ({ key: "fm_" + "f".repeat(40), metadata: {} }),
+      accountsPath, fetchImpl: async () => { throw new Error("no net") },
+    })
+    assert.equal(out.savedToFile, true, "陈旧锁应被清理后成功落盘")
+    assert.equal(JSON.parse(readFileSync(accountsPath, "utf8")).length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

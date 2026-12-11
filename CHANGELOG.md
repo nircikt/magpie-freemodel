@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.13 — 2026-12-11（第十二轮自检：账本并发丢失更新）
+
+第十一轮把单次落盘做成原子写，但**原子 rename 只防写坏、不防丢失更新**：
+两个 register 并发时 A 读 [old] 追加 a、B 同时读 [old] 追加 b，后写的整条覆盖先写的。
+这正是 AGENTS.md「账本铁律」警告的并行写互相覆盖。本轮查出并修复 **1 个高问题**。单测 60 → 63。
+
+- **BE（高）并发 register 丢失更新**：新增 `saveLedger`——
+  ① **进程内 promise 链**串行化同进程的并发调用；
+  ② **跨进程目录锁**（`mkdir` 原子持锁，`EEXIST` 即等待，`Atomics.wait` 休眠不烧 CPU，
+     >30s 陈旧锁自动清理防死锁，8s 超时 best-effort 绝不无限阻塞）；
+  ③ 锁内**重新读取 + 按 email+apiKey 去重合并**再原子写，历史账号一条不丢。
+  锁获取移进 try 内，任何异常（如父路径是文件 ENOTDIR）都归一成 saveError 而非裸抛。
+  tmp 文件名加 `process.pid` 避免跨进程同名碰撞。
+
+### 生产运行时原语实证（magpie 用 bun，单测用 Node，两者都要验）
+
+bun 主线程 `Atomics.wait` 可用（32ms timed-out，不像浏览器主线程会抛）；
+`mkdir` 锁重复返回 EEXIST；`renameSync` 原子替换正常；`statSync().mtimeMs` 为 number。
+——确认锁机制在真实生产运行时不会因 Atomics.wait 抛错而把落盘打成 saveError。
+
+### 回归测试（新增 3 条，临时目录隔离）
+
+并发两调用四条账号全保留 / 同 email+apiKey 去重 / 陈旧锁（60s）清理后成功落盘。
+另复核 statusInfo 无 A1 类吞错（tg 失败→quotaReadFailed、allow=0→quota:null）、
+relay 按响应 content-type 分流稳健（SSE+2xx 透传、错误体 8s 限时、overloaded 不重试只降级）。
+
+单测 63 通过 / 自检 32 通过。真实账本完好。
 ## 0.4.12 — 2026-12-11（第十一轮自检：register 落盘可靠性 + 参数防护 + 上游漂移复测）
 
 距上轮 19.5 小时，先复测上游：`/v1/models` 仍 5 个、与静态表完全一致，无漂移。
@@ -535,6 +562,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
