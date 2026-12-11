@@ -1535,3 +1535,106 @@ test("alertMessage 容忍额外 class、error/danger、success，无匹配返回
   assert.equal(alertMessage("no alert here"), "")
   assert.equal(alertMessage(null), "")
 })
+
+// ===== 第十八轮：拼图求解全区间覆盖（BX）+ 会话失效及时识别（CD）+ 损坏 filter 报错（BF'）=====
+test("solvePuzzle 缺口在最左/中间/最右都能命中（BX）", async () => {
+  const { solvePuzzle } = await import("../src/captcha.mjs")
+  const { deflateSync } = await import("node:zlib")
+  function crc32(buf) {
+    let c = 0xffffffff
+    for (let i = 0; i < buf.length; i++) { c ^= buf[i]; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)) }
+    return (c ^ 0xffffffff) >>> 0
+  }
+  function chunk(type, data) {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length)
+    const t = Buffer.from(type, "ascii")
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data])))
+    return Buffer.concat([len, t, data, crc])
+  }
+  // w×h 灰底图，rows [3,7)、cols [gapX, gapX+gapSize) 是暗缺口
+  function makePng(w, h, gapX, gapSize, filterByte = 0) {
+    const raw = Buffer.alloc(h * (1 + w * 4)); let o = 0
+    for (let y = 0; y < h; y++) {
+      raw[o++] = filterByte
+      for (let x = 0; x < w; x++) {
+        const dark = y >= 3 && y < 7 && x >= gapX && x < gapX + gapSize
+        raw[o++] = dark ? 30 : 200; raw[o++] = dark ? 30 : 200; raw[o++] = dark ? 30 : 200; raw[o++] = 255
+      }
+    }
+    const ihdr = Buffer.alloc(13)
+    ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0)),
+    ])
+  }
+  const durl = (buf) => "data:image/png;base64," + buf.toString("base64")
+  const W = 200, S = 40
+  assert.equal(solvePuzzle({ bgB64: durl(makePng(W, 10, 0, S)), y: 3, size: S }).x, 0, "缺口贴最左必须命中 0")
+  assert.equal(solvePuzzle({ bgB64: durl(makePng(W, 10, 80, S)), y: 3, size: S }).x, 80, "缺口居中必须命中 80")
+  assert.equal(solvePuzzle({ bgB64: durl(makePng(W, 10, W - S, S)), y: 3, size: S }).x, W - S, "缺口贴最右必须命中 maxX")
+})
+
+test("solveCaptcha：verify 报会话失效时立即抛 session_expired，不白耗重试（CD）", async () => {
+  const { solveCaptcha } = await import("../src/captcha.mjs")
+  const { deflateSync } = await import("node:zlib")
+  const w = 200, h = 10, s = 40
+  const raw = Buffer.alloc(h * (1 + w * 4)); let o = 0
+  for (let y = 0; y < h; y++) { raw[o++] = 0; for (let x = 0; x < w; x++) { raw[o++] = 200; raw[o++] = 200; raw[o++] = 200; raw[o++] = 255 } }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))])
+  function crc32(buf) { let c = 0xffffffff; for (let i = 0; i < buf.length; i++) { c ^= buf[i]; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)) } return (c ^ 0xffffffff) >>> 0 }
+  function chunk(type, data) { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const t = Buffer.from(type, "ascii"); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data]))); return Buffer.concat([len, t, data, crc]) }
+  const bg = "data:image/png;base64," + png.toString("base64")
+
+  const sessionDead = {
+    request: async (m, p) => (p === "/captcha/new"
+      ? { status: 200, json: { id: "c1", bg, y: 3, size: s } }
+      : { status: 200, json: { ok: false, error: "Session expired, please login again" } }),
+  }
+  let err = null
+  try { await solveCaptcha({ request: sessionDead.request }) } catch (e) { err = e }
+  assert.ok(err, "会话失效必须抛错")
+  assert.equal(err.code, "session_expired", "应报 session_expired 而不是连试 4 次")
+
+  const wrongTwice = {
+    request: async (m, p) => (p === "/captcha/new"
+      ? { status: 200, json: { id: "c1", bg, y: 3, size: s } }
+      : { status: 200, json: { ok: false, error: "captcha position incorrect" } }),
+  }
+  let err2 = null
+  try { await solveCaptcha({ request: wrongTwice.request, attempts: 2 }) } catch (e) { err2 = e }
+  assert.ok(err2 && err2.code !== "session_expired", "普通错误不得误判成会话失效")
+  assert.match(err2.message, /连续失败/)
+
+  const okOnce = {
+    request: async (m, p) => (p === "/captcha/new"
+      ? { status: 200, json: { id: "c1", bg, y: 3, size: s } }
+      : { status: 200, json: { ok: true, token: "tok123" } }),
+  }
+  const r = await solveCaptcha({ request: okOnce.request })
+  assert.equal(r.token, "tok123")
+})
+
+test("decodePng 损坏的 filter 字节显式报错，不静默产出错图（BF'）", async () => {
+  const { decodePng } = await import("../src/png.mjs")
+  const { deflateSync } = await import("node:zlib")
+  function crc32(buf) { let c = 0xffffffff; for (let i = 0; i < buf.length; i++) { c ^= buf[i]; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)) } return (c ^ 0xffffffff) >>> 0 }
+  function chunk(type, data) { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const t = Buffer.from(type, "ascii"); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data]))); return Buffer.concat([len, t, data, crc]) }
+  const w = 8, h = 4
+  const raw = Buffer.alloc(h * (1 + w * 4)); let o = 0
+  for (let y = 0; y < h; y++) { raw[o++] = y === 1 ? 9 : 0; for (let x = 0; x < w; x++) { raw[o++] = 120; raw[o++] = 120; raw[o++] = 120; raw[o++] = 255 } }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))])
+  let err = null
+  try { decodePng(png) } catch (e) { err = e }
+  assert.ok(err, "损坏 filter 必须抛错")
+  assert.match(err.message, /filter/)
+  // 合法 filter 0 仍正常解码
+  const good = Buffer.alloc(h * (1 + w * 4)); let o2 = 0
+  for (let y = 0; y < h; y++) { good[o2++] = 0; for (let x = 0; x < w; x++) { good[o2++] = 120; good[o2++] = 120; good[o2++] = 120; good[o2++] = 255 } }
+  const goodPng = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(good)), chunk("IEND", Buffer.alloc(0))])
+  const dec = decodePng(goodPng)
+  assert.equal(dec.width, 8); assert.equal(dec.height, 4)
+})
+

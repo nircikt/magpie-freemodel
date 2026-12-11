@@ -97,6 +97,10 @@ export function decodePng(buffer) {
         const upLeft = i >= channels ? prev[i - channels] : 0
         line[i] = (line[i] + paeth(left, prev[i], upLeft)) & 0xff
       }
+    } else if (filter > 4) {
+      // 损坏的 filter 字节：不还原会静默产出错图 → 算错 x 白耗尝试次数（错 10 次锁 5 分钟）。
+      // 宁可明确报错。
+      throw new Error(`PNG 第 ${y} 行 filter 字节非法（${filter}），图已损坏`)
     }
 
     for (let x = 0; x < width; x += 1) {

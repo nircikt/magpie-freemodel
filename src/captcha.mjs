@@ -60,11 +60,15 @@ export function solvePuzzle({ bgB64, y, size }) {
 
   let bestScore = -Infinity
   let bestX = 0
-  for (let x = 1; x < maxX; x += 1) {
+  // 合法区间是 [0, maxX]（契约 x ∈ [0, w-size]）。缺口贴最左时明暗过渡在 x=size 处，
+  // 普通梯度项会把答案带到缺口右缘（off-by-size 撞错、白耗尝试次数，错 10 次锁 5 分钟），
+  // 所以 x=0 要单独加「贴左边界缺口」信号：前 size 列明显偏暗且其后偏亮，只可能是缺口在 0。
+  const leftEdgeDark = Math.max(0, meanRange(band, size, size + 12) - meanRange(band, 0, 12))
+  for (let x = 0; x <= maxX; x += 1) {
     const left = meanRange(band, x - 12, x)
     const right = meanRange(band, x, x + 12)
     const drop = Math.max(0, left - right)
-    const score = grad[x - 1] + drop * 3
+    const score = (x > 0 ? grad[x - 1] : 0) + drop * 3 + (x === 0 ? leftEdgeDark * 4 : 0)
     if (score > bestScore) {
       bestScore = score
       bestX = x
@@ -106,6 +110,14 @@ export async function solveCaptcha({ request, referer, attempts = 4, rand = Math
     })
     const body = v.json || {}
     if (body.ok && body.token) return { token: String(body.token), x }
+    // 会话已失效时继续重试拼图只是白耗尝试次数：verify 的 error 文案若指向会话，
+    // 立刻抛「请重新登录」，别让用户看到四轮无意义的「连续失败」。
+    const msg = String(body.error || "")
+    if (/session|expired|not\s+logged|login|csrf|unauthenticated/i.test(msg)) {
+      const err = new Error(`会话已失效（${msg || "captcha verify 拒绝"}），请在浏览器里重新登录 FreeModel 后再试`)
+      err.code = "session_expired"
+      throw err
+    }
     if (body.locked) {
       const err = new Error(String(body.error || "验证码已锁定（错太多次，休息 5 分钟）"))
       err.code = "captcha_locked"

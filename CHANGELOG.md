@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.19 — 2026-12-12（第十八轮自检：拼图求解区间 off-by-one + 损坏 PNG 静默错图）
+
+深审逆向核心 captcha.mjs + png.mjs（拼图求解、拟人轨迹、手写 PNG 解码），查出 **3 个问题（1 中 2 低）**。单测 74 → 77。
+
+- **BX（中）solvePuzzle 求解区间 off-by-one 且缺贴左边界信号**：
+  契约是 x ∈ [0, w-size]，旧循环 `x=1..maxX-1` 两端都选不到——缺口贴最左（x=0）时
+  明暗过渡在 x=size 处，普通梯度项会把答案带到缺口右缘（off-by-size 撞错，白耗尝试次数；
+  站点错 10 次锁 5 分钟）。修复：循环扩成全区间 [0, maxX]，x=0 加「贴左边界缺口」专用信号
+  （前 size 列显著偏暗且其后偏亮 ×4 权重），x=0 无梯度项时按 0。
+- **BF'（低）decodePng 遇到非法 filter 字节静默产出错图**：
+  filter 值 >4 时无分支命中，扫描线不还原 → 错图 → 算错 x 白耗尝试次数。
+  修复：显式抛「PNG 第 N 行 filter 字节非法，图已损坏」。
+- **CD（低）solveCaptcha 会话失效时不及时识别，白耗 4 次重试**：
+  verify 回 `ok:false` 且 error 文案指向会话（session/expired/csrf/unauthenticated）时，
+  仍按普通拼图失败重试满 4 次。修复：立即抛 `session_expired` 并提示重新登录。
+
+### 回归测试（新增 3 条）
+
+solvePuzzle：自建最小 PNG 编码器（zlib+crc32）造缺口在最左/居中/最右三态，断言分别命中 0/80/maxX。
+solveCaptcha：会话失效立即抛 session_expired / 普通拼图错误不误判 / 成功路径取 token。
+decodePng：filter=9 抛错 / filter=0 正常解码。
+
+单测 77 通过 / 自检 32 通过。
 ## 0.4.18 — 2026-12-12（第十七轮自检：用量主数据被 logs 拖垮 + alert 提示正则脆弱）
 
 深审会话客户端 client.mjs（登录/注册/用量/邀请等请求与字段映射），查出 **2 个问题（1 中 1 低）**。单测 72 → 74。
@@ -681,6 +704,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
