@@ -27,7 +27,8 @@ export function createCheckinHook({ fetchImpl = globalThis.fetch } = {}) {
     try {
       tg = await client.telegramStatus()
     } catch (error) {
-      return { outcome: "failed", message: `读取额度失败：${error?.message ?? error}` }
+      // 瞬时读取失败 ≠ 账号坏：与上面 getAuth 失败一致标 kept，别让宿主把有效账号打死（§3）
+      return { outcome: "failed", message: `读取额度失败：${error?.message ?? error}`, signIn: "kept" }
     }
 
     const allowance = Number(tg?.tokens_allowance ?? 0)
@@ -38,6 +39,8 @@ export function createCheckinHook({ fetchImpl = globalThis.fetch } = {}) {
       const link = metaOf(auth).tgVerifyUrl
       return {
         outcome: "failed",
+        // 账号有效、只是没解锁：标 kept，不是 expired（§3：只有终局码才 expired）
+        signIn: "kept",
         message: `${who}：1M 免费额度还没解锁，需要在 Telegram 验证一次`
           + (link ? `（打开 ${link}）` : "（仪表盘点 Unlock free tokens）"),
       }

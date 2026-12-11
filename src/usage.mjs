@@ -18,7 +18,7 @@ function resetsInDays(nowMs, startMs, cycleDays) {
   return next
 }
 
-export function buildUsage({ auth, tg, series } = {}) {
+export function buildUsage({ auth, tg, series, tgFailed = false } = {}) {
   const meta = metaOf(auth)
   const windows = []
   const allowance = Number(tg?.tokens_allowance ?? meta.tokensAllowance ?? 0)
@@ -33,6 +33,13 @@ export function buildUsage({ auth, tg, series } = {}) {
       limit: allowance,
       unit: "tokens",
       display: `${fmt(Math.max(0, allowance - used))} / ${fmt(allowance)} 剩余`,
+    })
+  } else if (!verified && tgFailed) {
+    // tg 读取失败 ≠ 未验证：别把已验证账号误报成「未解锁」（与 statusInfo 的 quotaReadFailed 一致）
+    windows.push({
+      name: "免费额度（状态读取失败）",
+      unit: "tokens",
+      display: "额度状态暂时读取失败，不代表未解锁；稍后重试，或用 status / unlock 查看",
     })
   } else if (!verified) {
     windows.push({
@@ -86,7 +93,7 @@ export function createUsageReader({
     const tg = tgRes.status === "fulfilled" ? tgRes.value : null
     const series = usageRes.status === "fulfilled" ? usageRes.value?.series ?? null : null
     const failed = tgRes.status !== "fulfilled"
-    const value = buildUsage({ auth, tg, series })
+    const value = buildUsage({ auth, tg, series, tgFailed: failed })
     cache = { at: now(), authId, value, failed }
     return value
   }

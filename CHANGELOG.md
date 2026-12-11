@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.15 — 2026-12-11（第十四轮自检：额度状态诚实性 + checkin signIn 一致性）
+
+深审 usage.mjs / checkin.mjs（额度显示与签到 hook），查出 **2 个中问题**。单测 66 → 68。
+
+- **BI（中）buildUsage 把「tg 读取失败」误报成「未解锁」**：
+  `verified = tg?.verified===true || meta.tgVerified===true`。当 telegramStatus 瞬时失败
+  且 metadata 没有 tgVerified（贴 key 登录初态就是这样）时，verified=false → 推「免费额度（未解锁）」
+  窗口，告诉一个**已验证**用户「你没解锁」。与 statusInfo 的 quotaReadFailed 诚实处理不一致。
+  修复：buildUsage 加 `tgFailed` 入参；tg 失败且非 meta 验证时改报「状态读取失败，不代表未解锁」，
+  createUsageReader 把 `failed` 传进去。meta 已验证时仍用 meta 兜底出真实 used/limit。
+- **BL（中）checkin 两条失败路径漏 signIn:"kept"**：
+  tg 读取失败、以及「未验证」两条都只回 `{outcome:"failed"}` 不带 signIn，
+  而正上方 getAuth 失败路径明确设了 kept。契约 §3：瞬时失败/账号有效但未解锁都须 kept，
+  否则宿主可能把有效账号标 expired 打死。修复：两条都补 `signIn:"kept"`（未登录无 key 仍 expired）。
+
+### 回归测试（新增 2 条）
+
+buildUsage：tg 失败无 meta→读取失败窗口（非未解锁）/ tg 成功 verified:false→未解锁 /
+tg 失败但 meta 已验证→真实 used/limit 窗口。
+checkin：tg 抛错→kept / 未验证→kept / getAuth 抛错→kept / 无 key→expired。
+
+单测 68 通过 / 自检 32 通过。
 ## 0.4.14 — 2026-12-11（第十三轮自检：实时目录把工具/视觉能力全关）
 
 本轮深审 context.mjs 的模型映射，对真实上游逐字段核对，查出 **1 个高功能缺陷**。单测 63 → 66。
@@ -596,6 +618,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

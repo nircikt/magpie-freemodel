@@ -1400,3 +1400,44 @@ test("modelEntryFromApi 未知模型保守默认：tool_call=true 但不臆造�
   assert.equal(modelEntryFromApi({ id: "" }), null)
   assert.equal(modelEntryFromApi({}), null)
 })
+
+// ===== 第十四轮：额度状态诚实性（BI）+ checkin signIn 一致性（BL）=====
+test("buildUsage tg 读取失败且无 meta 验证态时不误报「未解锁」", async () => {
+  const { buildUsage } = await import("../src/usage.mjs")
+  const auth = { key: "fm_" + "a".repeat(40), metadata: {} }
+  const failed = buildUsage({ auth, tg: null, series: null, tgFailed: true })
+  assert.ok(failed.windows.some((w) => /状态读取失败/.test(w.name)), "应报读取失败")
+  assert.ok(!failed.windows.some((w) => /未解锁/.test(w.name)), "不得误报未解锁")
+  // 真未验证（tg 成功返回 verified:false）才报未解锁
+  const unverified = buildUsage({ auth, tg: { verified: false }, series: null, tgFailed: false })
+  assert.ok(unverified.windows.some((w) => /未解锁/.test(w.name)))
+  // tg 失败但 meta 已验证 → 用 meta 兜底出真实额度窗口
+  const metaVerified = buildUsage({
+    auth: { key: "fm_" + "b".repeat(40), metadata: { tgVerified: true, tokensAllowance: 1000000, tokensUsed: 500000 } },
+    tg: null, series: null, tgFailed: true,
+  })
+  assert.ok(metaVerified.windows.some((w) => w.limit === 1000000 && w.amount === 500000), "meta 兜底应给真实 used/limit")
+})
+
+test("checkin 瞬时失败与未验证都标 signIn:kept，未登录才 expired", async () => {
+  const { createCheckinHook } = await import("../src/checkin.mjs")
+  const auth = { key: "fm_" + "c".repeat(40), metadata: {} }
+  // tg 读取抛错 → kept
+  const hookFail = createCheckinHook({ fetchImpl: async () => { throw new Error("net down") } })
+  const r1 = await hookFail(async () => auth)
+  assert.equal(r1.outcome, "failed")
+  assert.equal(r1.signIn, "kept", "瞬时读取失败必须 kept")
+  // tg 返回未验证 → kept（账号有效只是没解锁）
+  const hookUnver = createCheckinHook({ fetchImpl: async () => new Response(
+    JSON.stringify({ success: true, verified: false, stage: "start", tokens_allowance: 0, tokens_used: 0 }),
+    { status: 200, headers: { "content-type": "application/json" } }) })
+  const r2 = await hookUnver(async () => auth)
+  assert.equal(r2.outcome, "failed")
+  assert.equal(r2.signIn, "kept", "未验证账号有效，须 kept 而非 expired")
+  // getAuth 抛错 → kept
+  const r3 = await hookFail(async () => { throw new Error("ipc") })
+  assert.equal(r3.signIn, "kept")
+  // 无 key → expired
+  const r4 = await hookFail(async () => ({ metadata: {} }))
+  assert.equal(r4.signIn, "expired")
+})
