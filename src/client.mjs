@@ -41,6 +41,24 @@ export function redirectMeansSuccess(status, location, formPath) {
   return true
 }
 
+// 抠 Laravel flash 提示。旧正则 `class="alert alert-error"` 要求 alert-error 紧跟引号，
+// 站点加一个 class（如 alert-error alert-dismissible）或用 alert-danger 就抓不到提示。
+// 这里容忍 class 列表里的任意额外项，error/danger 都算错误、success 算成功。
+export function alertMessage(text, { success = false } = {}) {
+  const src = String(text ?? "")
+  const want = success ? "success" : "error|danger"
+  // 先定位含目标 alert 类型的 class 属性（容忍任意额外 class，如 alert-error alert-dismissible）
+  const cls = new RegExp(`class="[^"]*\\balert-(?:${want})\\b[^"]*"`, "i").exec(src)
+  if (!cls) return ""
+  // 从该 class 属性之后，取第一个 > 到下一个 < 之间的文本作为提示
+  const after = src.slice(cls.index + cls[0].length)
+  const gt = after.indexOf(">")
+  if (gt < 0) return ""
+  const inner = after.slice(gt + 1)
+  const lt = inner.indexOf("<")
+  return (lt < 0 ? inner : inner.slice(0, lt)).trim()
+}
+
 export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand = Math.random } = {}) {
   const http = createHttp({ fetchImpl })
   for (const [k, v] of Object.entries(cookies ?? {})) {
@@ -62,11 +80,11 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
       form: { _token: token, email, password, remember: remember ? "1" : "0", captcha_token: cap.token },
       headers: { Origin: ORIGIN, Referer: `${ORIGIN}/login` },
     })
-    const err = /class="alert alert-error"[^>]*>([^<]+)</.exec(res.text || "")
+    const err = alertMessage(res.text)
     if (redirectMeansSuccess(res.status, res.location, "/login")) {
       return { ok: true, cookies: http.jar.all() }
     }
-    throw new FreeModelError(err ? err[1].trim() : "登录失败（密码错误或需要人机校验）", {
+    throw new FreeModelError(err || "登录失败（密码错误或需要人机校验）", {
       status: 401,
       code: "invalid_credentials",
     })
@@ -91,8 +109,7 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
     if (redirectMeansSuccess(res.status, res.location, "/register")) {
       return { ok: true, cookies: http.jar.all() }
     }
-    const err = /class="alert alert-error"[^>]*>([^<]+)</.exec(res.text || "")
-    const message = err ? err[1].trim() : "注册失败"
+    const message = alertMessage(res.text) || "注册失败"
     const code = DISPOSABLE_HINT.test(message)
       ? "disposable_email"
       : /already|exists|taken/i.test(message)
@@ -131,13 +148,20 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
     const data = await request("GET", `/dashboard/usage/data?range=${encodeURIComponent(range)}`, {
       headers: { Accept: "application/json" },
     })
-    const logs = await request("GET", `/dashboard/usage/logs?range=${encodeURIComponent(range)}&page=1`, {
-      headers: { Accept: "application/json" },
-    })
+    // logs 是补充明细，不能让它拖垮主数据：网络抖动/端点下线时 data 已到手，别整体抛错
+    let logs = null
+    try {
+      const logsRes = await request("GET", `/dashboard/usage/logs?range=${encodeURIComponent(range)}&page=1`, {
+        headers: { Accept: "application/json" },
+      })
+      logs = logsRes.status === 200 ? logsRes.json : null
+    } catch {
+      logs = null
+    }
     if (data.status !== 200 || !data.json) {
       throw new FreeModelError(`读取用量失败：HTTP ${data.status}`, { status: 502, code: "upstream_error" })
     }
-    return { series: data.json, logs: logs.status === 200 ? logs.json : null }
+    return { series: data.json, logs }
   }
 
   async function referral() {
@@ -154,11 +178,11 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
       form: { _token: token, code: String(code ?? "").trim() },
       headers: { Origin: ORIGIN, Referer: `${ORIGIN}/dashboard/referral` },
     })
-    const err = /class="alert alert-(error|success)"[^>]*>([^<]+)</.exec(res.text || "")
+    const message = alertMessage(res.text, { success: true })
     return {
       ok: res.status < 400,
       status: res.status,
-      message: err ? err[2].trim() : "",
+      message,
       location: res.location,
     }
   }

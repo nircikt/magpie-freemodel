@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.18 — 2026-12-12（第十七轮自检：用量主数据被 logs 拖垮 + alert 提示正则脆弱）
+
+深审会话客户端 client.mjs（登录/注册/用量/邀请等请求与字段映射），查出 **2 个问题（1 中 1 低）**。单测 72 → 74。
+
+- **BU（中）usage() 的 logs 端点失败会拖垮主数据**：
+  usage() 串行拉 `/dashboard/usage/data` 与 `/dashboard/usage/logs`，旧代码 `await request(logs)`
+  没有保护——logs 端点网络抖动或被站点下线时请求直接抛错，**连已经拿到的 data 也一起丢掉**，
+  整个用量读取失败。createUsageReader 靠 allSettled 兜住了，但 tools.mjs 的 usageInfo 直接调会整体失败。
+  修复：logs 请求包进 try/catch，失败归一成 `logs:null`，主 series 照常返回。
+- **BT/BW（低）三处 alert 提示正则脆弱**：
+  登录/注册/邀请 claim 用 `class="alert alert-error"`（claim 含 success）要求目标类紧跟引号，
+  站点加一个 class（alert-error alert-dismissible）或用 alert-danger 就抓不到提示，用户只看到笼统错误。
+  修复：新增 `alertMessage()`——先定位**含目标类型**的 class 属性（容忍任意额外 class、error/danger 都认），
+  再取其后首个 `>` 到 `<` 的文本；三处内联正则统一替换。
+
+### 回归测试（新增 2 条）
+
+usage：logs 端点抛错时仍返回主 series、logs 归一 null（不冒泡）。
+alertMessage：标准 / 多一个 class / alert-danger / success / alert-info 不抓 / 无匹配 / null。
+
+单测 74 通过 / 自检 32 通过。
 ## 0.4.17 — 2026-12-11（第十六轮自检：CSRF token 解析脆弱 + cookie Max-Age 误删）
 
 深审逆向核心 http.mjs（Cookie Jar / HTML 抠 token），按铁律先实测上游真实渲染再判，
@@ -660,6 +681,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

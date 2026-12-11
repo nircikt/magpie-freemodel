@@ -1507,3 +1507,31 @@ test("cookie jar 按完整 Max-Age 数值判过期，不误删 Max-Age=0123", as
   jar.absorb(["sid=jkl; Path=/"])
   assert.equal(jar.get("sid"), "jkl")
 })
+
+// ===== 第十七轮：用量主数据不被 logs 拖垮（BU）+ alert 提示容错（BT/BW）=====
+test("usage 的 logs 端点失败时仍返回主 data，不整体抛错", async () => {
+  const { sessionClient } = await import("../src/client.mjs")
+  const dataJson = JSON.stringify({ range: "7d", series: [{ t: 1, label: "x", tokens: 5 }] })
+  const client = sessionClient({
+    fetchImpl: async (url) => {
+      if (/\/usage\/logs/.test(url)) throw new Error("logs endpoint down")
+      if (/\/usage\/data/.test(url)) return new Response(dataJson, { status: 200, headers: { "content-type": "application/json" } })
+      throw new Error("unexpected " + url)
+    },
+  })
+  const out = await client.usage("7d")
+  assert.ok(out.series, "logs 挂掉时主 series 仍要返回")
+  assert.equal(out.series.series[0].tokens, 5)
+  assert.equal(out.logs, null, "logs 失败归一成 null，不冒泡")
+})
+
+test("alertMessage 容忍额外 class、error/danger、success，无匹配返回空", async () => {
+  const { alertMessage } = await import("../src/client.mjs")
+  assert.equal(alertMessage('<div class="alert alert-error">密码错了</div>'), "密码错了")
+  assert.equal(alertMessage('<div class="alert alert-error alert-dismissible">密码错了</div>'), "密码错了", "多一个 class 也要抓到")
+  assert.equal(alertMessage('<div class="alert alert-danger">邮箱被拒</div>'), "邮箱被拒", "alert-danger 也认")
+  assert.equal(alertMessage('<div class="alert alert-success">领取成功</div>', { success: true }), "领取成功")
+  assert.equal(alertMessage('<div class="alert alert-info">提示</div>'), "", "非错误类不抓")
+  assert.equal(alertMessage("no alert here"), "")
+  assert.equal(alertMessage(null), "")
+})
