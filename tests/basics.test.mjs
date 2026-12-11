@@ -2043,3 +2043,67 @@ test("statusInfo 在 tg 读失败且 meta 无额度时不得展示 0（JA）", a
   assert.equal(out2.quota.used, 250)
   assert.equal(out2.quota.remaining, 999750)
 })
+
+// ===== 第二十八轮：成功正文被当错误体做关键词匹配（KA，高危）=====
+test("成功回答里含 capacity/overloaded/no content 不得被误判成过载或空答案（KA）", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  for (const content of [
+    "The server capacity is 1000 requests per second.",
+    "This engine is overloaded when traffic spikes.",
+    "There is no content in that file.",
+    "The service is temporarily unavailable during maintenance.",
+  ]) {
+    let calls = 0
+    const seenModels = [];
+    const cooldownStore = new Map()
+    const relay = createRelay({
+      getAuth: async () => ({ key: "fm_" + "e".repeat(40), metadata: {} }),
+      sleepImpl: async () => {},
+      cooldownStore,
+      fetchImpl: async (_u, init) => {
+        calls += 1
+        seenModels.push(JSON.parse(init.body).model)
+        return new Response(JSON.stringify({
+          id: "chatcmpl-ok", object: "chat.completion",
+          choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 5, completion_tokens: 9, total_tokens: 14 },
+        }), { status: 200, headers: { "content-type": "application/json" } })
+      },
+    })
+    const res = await relay("https://freemodel.in/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "claude-haiku-5.5", messages: [{ role: "user", content: "q" }] }),
+    })
+    const txt = await res.text()
+    assert.equal(res.status, 200, "成功回答必须 200 透出：" + content)
+    assert.equal(calls, 1, "不得重试/降级：" + content)
+    assert.deepEqual(seenModels, ["claude-haiku-5.5"], "不得改写模型：" + content)
+    assert.equal(cooldownStore.size, 0, "不得熔断模型：" + content)
+    const parsed = JSON.parse(txt)
+    assert.equal(parsed.choices[0].message.content, content, "正文必须原样保留")
+    assert.ok(!parsed.error, "不得凭空造 error")
+  }
+})
+
+test("真过载/空答案仍然被正确识别（KA 对照，防守卫过宽）", async () => {
+  const { createRelay } = await import("../src/relay.mjs")
+  const cooldownStore = new Map()
+  let calls = 0
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_" + "f".repeat(40), metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore,
+    fetchImpl: async () => {
+      calls += 1
+      return new Response(JSON.stringify({ error: { code: "overloaded", message: "at peak capacity" } }),
+        { status: 503, headers: { "content-type": "application/json" } })
+    },
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "no-such-model-x", messages: [] }),
+  })
+  await res.text()
+  assert.ok(cooldownStore.size > 0, "真过载必须熔断")
+  assert.ok(calls >= 1)
+})

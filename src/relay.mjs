@@ -722,13 +722,19 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         parsed = null
       }
       const code = String(parsed?.error?.code ?? "")
-      const message = String(parsed?.error?.message ?? textBody ?? "").slice(0, 400)
+      // 成功响应没有 error 字段，旧代码把 message 兜底成**整个正文**，再拿它做错误关键词匹配：
+      // 模型答案里出现 "capacity" / "overloaded" / "no content"（问服务器容量、答"无内容"都会命中）
+      // 就被误判成过载/空答案 → 熔断 + 降级 + 重试，白烧额度还答非所问。
+      // 错误关键词只允许在「非 2xx 或确实带 error 体」时参与匹配。
+      const hasErrorBody = !res.ok || Boolean(parsed?.error)
+      const message = String(parsed?.error?.message ?? (hasErrorBody ? textBody : "")).slice(0, 400)
 
       // 上游过载空答案：200 或流式空体都算
       // 注意：不要把 overloaded/overloaded_error 归到这里——那是容量满载，抬 max_tokens 重试没用，
       // 由下面的 modelOverloaded 分支单独熔断处理。
-      const emptyAnswer = code === "empty_answer"
-        || /no answer|no response|no content|returned no answer/i.test(message)
+      const emptyAnswer = hasErrorBody
+        && (code === "empty_answer"
+          || /no answer|no response|no content|returned no answer/i.test(message))
       if (emptyAnswer) {
         if (attempt < 2) {
           // 实测（2026-12-07）：glm-5.3-flash 是推理型，max_tokens≤12 时预算全给 reasoning，
@@ -759,9 +765,10 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       // 6/6 全过载。此前误把 "Please retry" 当"可重试断流"重试 3 次，每次上游挂 4~100s，
       // 叠加到 400s 撞穿宿主硬限。正解：熔断该模型 + 快速失败 + 建议换模型。
       // 上游 overloading 时重试不会更快恢复，只会浪费并发名额和拖垮会话。
-      const modelOverloaded = code === "overloaded"
-        || errType === "overloaded_error"
-        || /at peak capacity|capacity|overloaded|temporarily unavailable|engine is temporarily at peak/i.test(message)
+      const modelOverloaded = hasErrorBody
+        && (code === "overloaded"
+          || errType === "overloaded_error"
+          || /at peak capacity|capacity|overloaded|temporarily unavailable|engine is temporarily at peak/i.test(message))
       if (modelOverloaded) {
         cooldown.set(model, Date.now() + COOLDOWN_MS)
         note(`模型 ${model} 容量满载（${res.status} ${code}），熔断 ${COOLDOWN_MS / 1000}s：${message}`)

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.29 — 2026-12-12（第二十八轮自检：成功回答被当错误体做关键词匹配）
+
+深审 relay.mjs 全部 936 行（错误翻译 / 降级链 / 闸门 / 看门狗 / 目录缓存）与 http.mjs 169 行，查出 **1 个高危问题**。单测 98 → 100。
+
+- **KA（高危）非流式成功响应的正文被当成错误体做关键词匹配**：
+  `const message = String(parsed?.error?.message ?? textBody ?? "")` —— ��功响应没有 error 字段，
+  message 兜底成**整个 JSON 正文**；随后 `emptyAnswer`（`/no content|no answer|no response/i`）与
+  `modelOverloaded`（`/capacity|overloaded|temporarily unavailable|at peak capacity/i`，**且完全没有状态码守卫**）
+  都拿它匹配。后果：用户问「服务器容量多大」、模型答 "The server capacity is 1000 requests per second."，
+  这条**成功回答**被判成上游过载 → 熔断该模型 90s + 自动降级换模型 + 重试，
+  白烧免费额度、答非所问，还把健康模型误标熔断。答案含 "no content" / "temporarily unavailable" 同理。
+  修复：新增 `hasErrorBody = !res.ok || Boolean(parsed?.error)` 守卫；
+  message 只在 hasErrorBody 时才兜底成 textBody；emptyAnswer 与 modelOverloaded 均只在 hasErrorBody 时匹配。
+
+### 回归测试（新增 2 条）+ 前后对照（验证铁律）
+
+KA 正例：4 种含关键词的成功回答（capacity / overloaded / no content / temporarily unavailable）
+必须 200 原样透出、上游只调 1 次、模型名不改写、cooldownStore 为空、正文逐字保留、无凭空 error。
+KA 对照：真 503 `{"error":{"code":"overloaded"}}` 仍必须熔断（防守卫过宽把真错误放过）。
+
+- 修复前（临时把守卫改回 `hasErrorBody = true` 复现）：**99 通过 / 1 失败**，
+  AssertionError「成功回答必须 200 透出：The server capacity is 1000 requests per second.」
+- 修复后：**100 通过 / 0 失败**；`node scripts/check.mjs` → **32 / 0**。
+
+单测 100 通过 / 自检 32 通过。
 ## 0.4.28 — 2026-12-12（第二十七轮：修正 0.4.27 的误发布 + statusInfo 假额度真修复）
 
 **重要：0.4.27 是误发布**——当时把「改代码」与「commit/发版/重装」放进同一批并行调用，两个 edit 因 old_string 不匹配而失败，
@@ -898,6 +923,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
