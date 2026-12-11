@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.4.22 — 2026-12-12（第二十一轮自检：range 静默改写 + 签到假数字 + offset 归 0 + cookie 删除/预取消/resetsAt）
+
+深审 index.mjs 工具装配层 + checkin.mjs，并派独立子代理核查 context/http/usage，共查出 **6 个问题（3 中 3 低）**。单测 82 → 88。
+
+- **EB（中）usage 工具把非法 range 静默改写成 7d**：
+  旧写法 `range==="30d"?"30d":"7d"` 会把 "30D"/"30d "/拼错值一律落到 7d，用户拿 7 天数据当 30 天看。
+  修复：trim+toLowerCase 归一后交 usageInfo 校验，非法值给可读错误而非静默换数据。
+- **EC（中）checkin 已验证但额度缺失时拼「剩余 0 / 0 tokens（0%）」**：
+  把「读不到」谎报成「用完了」，误导账号状态判断（dsh-plugin-dev V3：缺值用描述性兜底，禁 ?? 0 拼数字）。
+  修复：verified 且 allowance 缺失/≤0 时如实报「没读到额度数字，稍后用 status 复核」，不标 expired。
+- **EE（中���register offset 数字字符串被静默归 0**：
+  宿主/脚本传 "2"（字符串）时 Number.isInteger 判 false → offset=0 → 同一批账号重复注册（白耗拼图尝试 + email_taken）。
+  修复：index.mjs 与 tools.mjs 两处都先 Number() 归一再判整数。
+- **EF（低）cookie jar 删除漏负 Max-Age 与过去 Expires**（子代理实证）：
+  正则只认非负 Max-Age、完全忽略 Expires；Laravel 登出用 `Max-Age=-1` 或过去 Expires 删 cookie，
+  旧代码不删 → 失效 session cookie 一直带回请求。修复：认 -?\d+ 且 ≤0 删；Expires 在过去也删；有效值不误删。
+- **EG（低）预 abort 的 signal 仍真的发请求**（子代理实证）：
+  addEventListener 对「添加前就已 abort」的 signal 不触发，55s 工具超时已过/用户已取消时还在打上游。
+  修复：try 内先查 signal.aborted，已取消直接抛 AbortError，fetch 根本不发起。
+- **EH（低）buildUsage 的 resetsAt 随统计 range 漂移**（子代理实证）：
+  用 series.start（绘图窗口起点 now-7d/now-30d）推额度重置日，7d 恒 now+23d、30d 恒 now+30d——编造数据。
+  修复：上游无权威周期起点字段，删除 resetsInDays，不再报 resetsAt（§4：厂商没报就不写）。
+
+### 回归测试（新增 6 条）
+
+EB：usage 工具 range="5d" 必须报错不得静默给 7d。
+EC：checkin 三态（缺额度不拼 0/0、正常额度 999,000/1,000,000、未解锁 kept）。
+EE：registerMany offset="2" 从第三个开始不重注册。
+EF：jar 四态（负 Max-Age 删 / 过去 Expires 删 / Max-Age=0123 不误删 / 未来 Expires 保留）。
+EG：预 abort signal + mock 计数器，断言 fetch 0 次且抛 AbortError。
+EH：同一 tg 只改 series.start（7d vs 30d），断言两者都无 resetsAt、额度窗口仍正常。
+
+单测 88 通过 / 自检 32 通过。
 ## 0.4.21 — 2026-12-12（第二十轮自检：status 模型表名存实亡 + uid 全库无人写 + loader UA 残留）
 
 深审 tools.mjs 全文 + index.mjs 装配层，查出 **3 个问题（2 中 1 低）**。单测 79 → 82。
@@ -749,6 +782,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

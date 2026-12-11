@@ -4,19 +4,15 @@
 //   telegram/status -> {success, verified, stage, tokens_allowance, tokens_used}
 //   usage/data       -> {range, now, start, end, step, series:[{t,label,requests,tokens,input,output,cached,reasoning,cost,errors}]}
 
-import { FREE_LIMITS, ME_TTL_MS } from "./context.mjs"
+import { ME_TTL_MS } from "./context.mjs"
 import { sessionClient } from "./client.mjs"
 import { cookiesOf, emailOf, keyOf, metaOf, uidOf } from "./auth.mjs"
 
 const fmt = (n) => (Number.isFinite(n) ? n.toLocaleString("en-US") : "—")
 
-function resetsInDays(nowMs, startMs, cycleDays) {
-  if (!Number.isFinite(startMs) || startMs <= 0) return undefined
-  const cycleMs = cycleDays * 24 * 3600 * 1000
-  let next = startMs
-  while (next <= nowMs) next += cycleMs
-  return next
-}
+// 不再从 series.start 推 resetsAt：那是 /dashboard/usage/data 的**绘图窗口起点**（now-7d / now-30d），
+// 不是额度周期起点。用它推出来的「重置日」随统计 range 漂移（7d 恒 now+23d、30d 恒 now+30d），
+// 是编造的数据（dsh-plugin-dev §4：厂商没报就不写）。上游没有权威的周期起点字段，就不报 resetsAt。
 
 export function buildUsage({ auth, tg, series, tgFailed = false } = {}) {
   const meta = metaOf(auth)
@@ -62,15 +58,10 @@ export function buildUsage({ auth, tg, series, tgFailed = false } = {}) {
   // 而这是「用量旁注」不是配额窗口（dsh-plugin-dev §4：没报 used 就绝不填 0）。
   // 按天明细走 `usage` 工具（range=7d|30d），配额窗口只报真实 used/limit。
 
-  const nowMs = Date.now()
-  const startMs = Number(series?.start) ? Number(series.start) * 1000 : 0
-  const next = resetsInDays(nowMs, startMs, FREE_LIMITS.cycleDays)
-
   return {
     user: emailOf(auth) || uidOf(auth) || undefined,
     plan: verified ? "free（已解锁 1M/月）" : "free（TG 未验证）",
     windows,
-    ...(next ? { resetsAt: new Date(next).toISOString() } : {}),
   }
 }
 

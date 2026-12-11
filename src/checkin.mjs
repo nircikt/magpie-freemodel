@@ -31,9 +31,20 @@ export function createCheckinHook({ fetchImpl = globalThis.fetch } = {}) {
       return { outcome: "failed", message: `读取额度失败：${error?.message ?? error}`, signIn: "kept" }
     }
 
-    const allowance = Number(tg?.tokens_allowance ?? 0)
-    const used = Number(tg?.tokens_used ?? 0)
     const who = emailOf(auth) || "FreeModel"
+    const allowanceRaw = tg?.tokens_allowance
+    const usedRaw = tg?.tokens_used
+    if (tg?.verified === true && (!Number.isFinite(Number(allowanceRaw)) || Number(allowanceRaw) <= 0)) {
+      // 已验证但上游没给额度数字：不能 `?? 0` 拼出「剩余 0 / 0 tokens（0%）」——
+      // 那是把「读不到」谎报成「用完了」，会让宿主/用户误判账号状态（dsh-plugin-dev V3）。
+      return {
+        outcome: "done",
+        message: `${who}：Telegram 已验证，但本次没读到额度数字（上游未返回或暂时异常），请稍后用 status 工具复核`,
+      }
+    }
+
+    const allowance = Number(allowanceRaw ?? 0)
+    const used = Number(usedRaw ?? 0)
 
     if (tg?.verified !== true) {
       const link = metaOf(auth).tgVerifyUrl

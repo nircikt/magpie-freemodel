@@ -172,7 +172,9 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
           additionalProperties: false,
         },
         async execute(args = {}, ctx2 = {}) {
-          const range = String(args?.range ?? "7d").trim() === "30d" ? "30d" : "7d"
+          // 归一化大小写/空白后交给 usageInfo 校验：旧写法把 "30D"/"30d " 静默改写成 7d，
+          // 用户拿着 7 天数据当 30 天看（静默错误比报错更糟）；非法值现在会拿到可读错误
+          const range = String(args?.range ?? "7d").trim().toLowerCase()
           return usageInfo({ range, fetchImpl: fetchFor(ctx2?.abort) })
         },
       },
@@ -226,7 +228,10 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
             return { ok: false, error: 'accounts 必须是非空数组：[{"email":"…","password":"…"}]（可选 name），单次最多 3 个' }
           }
           const list = args.accounts
-          const offset = Number.isInteger(args?.offset) && args.offset > 0 ? args.offset : 0
+          // 宿主/脚本可能把 offset 传成数字字符串（"3"）；Number.isInteger 直接判 false 会静默归 0，
+          // 于是同一批账号被重复注册（白耗拼图尝试次数 + 拿到 email_taken）。归一成数字。
+          const offsetNum = Number(args?.offset)
+          const offset = Number.isInteger(offsetNum) && offsetNum > 0 ? offsetNum : 0
           const result = await registerMany({
             accounts: list,
             offset,

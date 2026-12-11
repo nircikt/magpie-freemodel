@@ -20,11 +20,23 @@ export function createJar(initial = {}) {
       const name = pair.slice(0, eq).trim()
       const value = pair.slice(eq + 1).trim()
       if (!name) continue
-      // 过期 cookie（Max-Age<=0）直接删掉。按完整数值判，别用 /max-age=0/ 子串——
-      // 那会把 Max-Age=0123（=123 秒，有效）误判成过期而错删。
-      const ma = /(?:^|;)\s*max-age\s*=\s*(\d+)/i.exec(raw)
-      if (ma && Number(ma[1]) <= 0) jar.delete(name)
-      else jar.set(name, value)
+      // 过期 cookie 直接删掉：Max-Age<=0（含负数，Laravel 登出常用 -1）或 Expires 在过去。
+      // 按完整数值判，别用 /max-age=0/ 子串——那会把 Max-Age=0123（=123 秒，有效）误判成过期。
+      // 不处理负 Max-Age / 过去 Expires 会让登出后的失效 session cookie 一直带在请求里。
+      const ma = /(?:^|;)\s*max-age\s*=\s*(-?\d+)/i.exec(raw)
+      if (ma && Number(ma[1]) <= 0) {
+        jar.delete(name)
+        continue
+      }
+      const ex = /(?:^|;)\s*expires\s*=\s*([^;]+)/i.exec(raw)
+      if (ex) {
+        const t = Date.parse(ex[1].trim())
+        if (Number.isFinite(t) && t <= Date.now()) {
+          jar.delete(name)
+          continue
+        }
+      }
+      jar.set(name, value)
     }
   }
 
@@ -78,9 +90,11 @@ export function createHttp({ fetchImpl = globalThis.fetch, jar = createJar(), ti
     const timer = setTimeout(() => ctrl.abort(), timeout ?? timeoutMs)
     const onAbort = () => ctrl.abort()
     signal?.addEventListener?.("abort", onAbort, { once: true })
-
+    // 监听器对「添加��就已 abort」的 signal 不触发：不补这一刀，预取消的请求仍会真的发出去
+    // （55s 工具超时已过/用户已取消时还在打上游，白耗额度与拼图尝试次数）
     let res
     try {
+      if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError")
       res = await fetchImpl(url, { method, headers: h, body, redirect, signal: ctrl.signal })
 
       const setCookies = typeof res.headers.getSetCookie === "function"

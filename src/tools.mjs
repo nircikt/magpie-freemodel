@@ -363,7 +363,9 @@ export async function registerMany({
       results: [], registered: 0, processed: 0, remaining: 0, nextOffset: null,
     }
   }
-  const start = Number.isInteger(offset) && offset > 0 ? offset : 0
+  // offset 可能来自脚本的数字字符串（"2"）：Number.isInteger("2") 为 false，静默归 0 会重复注册同一批
+  const offsetNum = Number(offset)
+  const start = Number.isInteger(offsetNum) && offsetNum > 0 ? offsetNum : 0
   const slice = accounts.slice(start, start + perCall)
   const deadline = Date.now() + budgetMs
   const results = []

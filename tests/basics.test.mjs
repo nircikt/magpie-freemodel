@@ -1726,3 +1726,107 @@ test("loader base UA 用真实版本号而不是 0.1（DF）", async () => {
   const src = await import("node:fs").then((fs) => fs.promises.readFile(new URL("../index.mjs", import.meta.url), "utf8"))
   assert.ok(!src.includes('magpie-freemodel/0.1'), "index.mjs 不得再硬编码 0.1")
 })
+
+// ===== 第二十一轮：usage range 静默改写（EB）+ 签到额度缺值造假数字（EC）+ offset 数字字符串（EE）=====
+test("usage 工具不把非法 range 静默改写成 7d（EB）", async () => {
+  const mod = await import("../index.mjs")
+  const plugin = await mod.default({}, {})
+  const bad = await plugin.tool.usage.execute({ range: "5d" })
+  assert.equal(bad.ok, false, "非法 range 必须报错，不能静默给 7 天数据")
+  assert.match(bad.error, /7d|30d/)
+})
+
+test("checkin 已验证但额度缺失时不拼「0 / 0」（EC）", async () => {
+  const { createCheckinHook } = await import("../src/checkin.mjs")
+  const key = "fm_" + "e".repeat(40)
+  const auth = { key, metadata: { apiKey: key, email: "u@ex.com" } }
+  const mk = (body) => async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
+  const getAuth = async () => auth
+
+  const noAllow = createCheckinHook({ fetchImpl: mk({ success: true, verified: true }) })
+  const r1 = await noAllow(getAuth)
+  assert.ok(!/0 \/ 0|0 \/ 0 tokens/.test(r1.message), "缺额度时不得拼出 0 / 0：" + r1.message)
+  assert.match(r1.message, /没读到额度数字/)
+  assert.notEqual(r1.signIn, "expired", "读不到额度不是账号失效")
+
+  const ok = createCheckinHook({ fetchImpl: mk({ success: true, verified: true, tokens_allowance: 1000000, tokens_used: 1000 }) })
+  const r2 = await ok(getAuth)
+  assert.equal(r2.outcome, "done")
+  assert.match(r2.message, /999,000 \/ 1,000,000/)
+
+  const unverified = createCheckinHook({ fetchImpl: mk({ success: true, verified: false }) })
+  const r3 = await unverified(getAuth)
+  assert.equal(r3.signIn, "kept", "未解锁不得标 expired")
+})
+
+test("registerMany 接受数字字符串 offset，不重复注册同一批（EE）", async () => {
+  const { registerMany } = await import("../src/tools.mjs")
+  const { mkdtempSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "fm-ledger-"))
+  const seen = []
+  const registerImpl = async ({ email }) => {
+    seen.push(email)
+    return { key: "fm_" + "f".repeat(40), metadata: {} }
+  }
+  const accounts = [
+    { email: "a@ex.com", password: "password1" },
+    { email: "b@ex.com", password: "password1" },
+    { email: "c@ex.com", password: "password1" },
+  ]
+  const out = await registerMany({
+    accounts, offset: "2", registerImpl,
+    accountsPath: join(dir, "ledger.json"),
+  })
+  assert.deepEqual(seen, ["c@ex.com"], "字符串 offset=2 必须从第三个开始，不能归 0 重注册 a/b")
+  assert.equal(out.processed, 1)
+  assert.equal(out.remaining, 0)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+// ===== 第二十一轮（并行审计）：cookie 删除漏负 Max-Age/过去 Expires（EF）+ 预 abort 仍发请求（EG）+ resetsAt 随 range 漂移（EH）=====
+test("cookie jar 认负 Max-Age 与过去 Expires 的删除型 Set-Cookie（EF）", async () => {
+  const { createJar } = await import("../src/http.mjs")
+  const jar = createJar({ sid: "abc" })
+  jar.absorb(["sid=; Max-Age=-1"])
+  assert.equal(jar.has("sid"), false, "负 Max-Age 必须删 cookie（Laravel 登出常用 -1）")
+
+  const jar2 = createJar({ sid: "abc" })
+  jar2.absorb(["sid=; expires=Thu, 01 Jan 1970 00:00:00 GMT"])
+  assert.equal(jar2.has("sid"), false, "过去 Expires 必须删 cookie")
+
+  // 有效 cookie 不被误删
+  const jar3 = createJar()
+  jar3.absorb(["sid=xyz; Max-Age=0123"])
+  assert.equal(jar3.get("sid"), "xyz", "Max-Age=0123 是 123 秒有效，不得误删")
+  const jar4 = createJar()
+  jar4.absorb(["sid=xyz; expires=" + new Date(Date.now() + 3600000).toUTCString()])
+  assert.equal(jar4.get("sid"), "xyz", "未来 Expires 是有效 cookie")
+})
+
+test("预 abort 的 signal 不再发起请求（EG）", async () => {
+  const { createHttp } = await import("../src/http.mjs")
+  let calls = 0
+  const fetchImpl = async () => { calls++; return new Response("ok", { status: 200 }) }
+  const http = createHttp({ fetchImpl })
+  const c = new AbortController()
+  c.abort()
+  let err = null
+  try { await http.request("GET", "https://example.in/x", { signal: c.signal }) } catch (e) { err = e }
+  assert.equal(calls, 0, "预取消的请求不得真的发出去")
+  assert.ok(err && err.name === "AbortError", "应抛 AbortError")
+})
+
+test("buildUsage 不再编造随 range 漂移的 resetsAt（EH）", async () => {
+  const { buildUsage } = await import("../src/usage.mjs")
+  const auth = { key: "fm_" + "g".repeat(40), metadata: { apiKey: "fm_" + "g".repeat(40) } }
+  const tg = { verified: true, tokens_allowance: 1000000, tokens_used: 1000 }
+  const now = Math.floor(Date.now() / 1000)
+  const a = buildUsage({ auth, tg, series: { start: now - 7 * 86400 } })
+  const b = buildUsage({ auth, tg, series: { start: now - 30 * 86400 } })
+  assert.equal(a.resetsAt, undefined, "无权威周期字段时不得报 resetsAt")
+  assert.equal(b.resetsAt, undefined, "7d/30d 两个 range 都不该编造重置日")
+  assert.equal(a.windows.length, 1, "额度窗口仍正常")
+  assert.match(a.windows[0].display, /999,000 \/ 1,000,000/)
+})
