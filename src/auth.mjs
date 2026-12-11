@@ -8,6 +8,9 @@
 import { createHash } from "node:crypto"
 import { ORIGIN, FREE_LIMITS } from "./context.mjs"
 import { sessionClient, FreeModelError } from "./client.mjs"
+// auth.mjs -> client.mjs -> http.mjs 已存在依赖链，auth 直接引 http 的 pickApiKey 不构成循环
+// （http.mjs 只依赖 context.mjs）。复制一份正则的写法会在改一处漏一处。
+import { pickApiKey } from "./http.mjs"
 
 // 账号标识绝不能含密钥material：accountId / access 会进 magpie 账号列表与 GUI，
 // 而 `magpie accounts` 的输出常被 agent 贴进对话（项目铁律 #2：密钥不进对话/日志）。
@@ -220,7 +223,7 @@ export async function loginWithCookies({ cookies, fetchImpl = globalThis.fetch }
       code: "session_expired",
     })
   }
-  const key = pickApiKeyFromHtml(res.text)
+  const key = pickApiKey(res.text)
   if (!key) {
     throw new FreeModelError("会话有效但没读到 API Key：先在仪表盘 API keys 页建一个再导入", { status: 502, code: "no_api_key" })
   }
@@ -266,11 +269,7 @@ export async function loginWithCookies({ cookies, fetchImpl = globalThis.fetch }
   }
 }
 
-// 从 api-keys 页里抠 fm_ 明文（与 http.mjs 的 pickApiKey 同规则，这里避免循环依赖再写一份）
-function pickApiKeyFromHtml(html) {
-  const m = /"key"\s*:\s*"(fm_[A-Za-z0-9_\-]{16,})"/.exec(String(html ?? ""))
-  return m ? m[1] : ""
-}
+// 账号邮箱 helpers 在上方；fm_ 抠取统一用 http.mjs 的 pickApiKey（见顶部 import）
 
 // 账号邮箱：dashboard / settings 两种渲染都认
 export function pickEmail(html) {
@@ -279,8 +278,18 @@ export function pickEmail(html) {
   if (a) return a[1].trim()
   const b = /class="em truncate"[^>]*>([^<]+@[^<]+)</.exec(src)
   if (b) return b[1].trim()
-  const c = /name="email"\s+value="([^"]+@[^"]+)"/.exec(src)
-  return c ? c[1].trim() : ""
+  // name="email" 的 input：逐个标签解析（与属性顺序无关，同 BP 教训）
+  const tagRe = /<input\b[^>]*>/gi
+  let m
+  while ((m = tagRe.exec(src))) {
+    const tag = m[0]
+    if (!/name\s*=\s*["']email["']/i.test(tag)) continue
+    if (/type\s*=\s*["'](?:hidden|text|email)["']/i.test(tag) || !/type\s*=/i.test(tag)) {
+      const v = /value\s*=\s*["']([^"']*@[^"']*)["']/i.exec(tag)
+      if (v && v[1].includes("@")) return v[1].trim()
+    }
+  }
+  return ""
 }
 
 // ---------------------------------------------------------------------------

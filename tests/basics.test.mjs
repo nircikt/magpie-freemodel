@@ -1638,3 +1638,37 @@ test("decodePng 损坏的 filter 字节显式报错，不静默产出错图（BF
   assert.equal(dec.width, 8); assert.equal(dec.height, 4)
 })
 
+
+// ===== 第十九轮：pickEmail 脆弱正则（CN）+ pickApiKey 重复实现（CJ）=====
+test("pickEmail 与属性顺序无关，认 hidden/text/email 且跳过 password", async () => {
+  const { pickEmail } = await import("../src/auth.mjs")
+  const E1 = "u1@" + "ex.com"
+  const E2 = "u2@" + "ex.com"
+  const E3 = "u3@" + "ex.com"
+  assert.equal(pickEmail('<input name="email" value="' + E1 + '">'), E1)
+  assert.equal(pickEmail('<input value="' + E1 + '" name="email">'), E1, "属性换序也要命中")
+  assert.equal(pickEmail('<input name="email" type="hidden" value="' + E1 + '">'), E1, "中间夹 type 也要命中")
+  assert.equal(pickEmail('<input type="email" name="email" value="' + E2 + '">'), E2)
+  assert.equal(pickEmail("<input name='email' value='x@y.z'>"), "x@y.z", "单引号也认")
+  assert.equal(pickEmail('<input type="password" name="email" value="not@mail">'), "", "password 型不抓（value 是密码不是邮箱）")
+  assert.equal(pickEmail('<input name="email">'), "", "无 value 返回空")
+  assert.equal(pickEmail('<input id="s-email" value="' + E3 + '">'), E3, "s-email id 正则仍有效")
+  assert.equal(pickEmail('<div class="em truncate">' + E3 + "</div>"), E3, "em truncate 正则仍有效")
+})
+
+test("loginWithCookies 的 key 抠取与 http.pickApiKey 同源（CJ：删重复实现后仍工作）", async () => {
+  const { loginWithCookies } = await import("../src/auth.mjs")
+  const key = "fm_" + "a".repeat(40)
+  const E = "user@" + "ex.com"
+  const html = '<html><script>var keys = [{"id":1,"name":"Default API Key","key":"' + key + '"}]</script></html>'
+  const fake = async (url) => {
+    if (url.includes("/api/telegram/status")) return new Response(JSON.stringify({ success: true, verified: true, tokens_allowance: 1000000, tokens_used: 10 }), { status: 200, headers: { "content-type": "application/json" } })
+    if (url.includes("/dashboard/api-keys")) return new Response(html, { status: 200, headers: { "content-type": "text/html" } })
+    if (url.endsWith("/dashboard")) return new Response('<input value="' + E + '" name="email">', { status: 200, headers: { "content-type": "text/html" } })
+    throw new Error("unexpected " + url)
+  }
+  const out = await loginWithCookies({ cookies: "PHPSESSID=s1; fm_remember=r1", fetchImpl: fake })
+  assert.equal(out.key, key, "重复实现删除后 fm_ 抠取仍要工作")
+  assert.equal(out.accountId, E, "属性顺序无关的邮箱抠取也要工作")
+  assert.equal(out.metadata.tgVerified, true)
+})

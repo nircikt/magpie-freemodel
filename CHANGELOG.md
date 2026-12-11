@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.20 — 2026-12-12（第十九轮自检：pickEmail 同款脆弱正则 + pickApiKey 重复实现）
+
+深审 auth.mjs（四种登录入口、登录态归一化、会话导入），查出 **2 个问题（1 中 1 低）**。单测 77 → 79。
+
+- **CN（中）pickEmail 的 name="email" 正则与 BP 同款脆弱**：
+  旧正则 `name="email"\s+value="..."` 要求 name 紧跟 value——属性换序（value 在前）、
+  name 与 value 间夹 type 都漏，浏览器导入的账号邮箱会退化成指纹 keyLabel（丢失邮箱身份）。
+  修复：逐个 input 标签解析（与属性顺序无关），认 hidden/text/email 或无 type，
+  **跳过 password 型**（那格 value 是密码不是邮箱）；s-email id / em truncate 两条快路保留。
+- **CJ（低）pickApiKeyFromHtml 与 http.mjs 的 pickApiKey 完全重复**：
+  注释说「避免循环依赖再写一份」——但 auth→client→http 链已存在，http 只依赖 context，
+  auth 直接 import http.pickApiKey 根本不构成循环。重复实现在改一处漏一处。
+  修复：删除重复函数，统一 import。
+
+### 回归测试（新增 2 条）
+
+pickEmail 九态（标准/换序/夹 type/type=email/单引号/password 不抓/无 value/s-email/em truncate）。
+loginWithCookies：删重复实现后 fm_ 抠取仍工作 + 属性换序邮箱抠取仍工作 + tgVerified 透传（真 fetchImpl 走完整链路）。
+
+单测 79 通过 / 自检 32 通过。
 ## 0.4.19 — 2026-12-12（第十八轮自检：拼图求解区间 off-by-one + 损坏 PNG 静默错图）
 
 深审逆向核心 captcha.mjs + png.mjs（拼图求解、拟人轨迹、手写 PNG 解码），查出 **3 个问题（1 中 2 低）**。单测 74 → 77。
@@ -704,6 +724,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
