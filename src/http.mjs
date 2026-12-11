@@ -20,8 +20,10 @@ export function createJar(initial = {}) {
       const name = pair.slice(0, eq).trim()
       const value = pair.slice(eq + 1).trim()
       if (!name) continue
-      // 过期 cookie（Max-Age=0）直接删掉
-      if (/max-age=0/i.test(raw)) jar.delete(name)
+      // 过期 cookie（Max-Age<=0）直接删掉。按完整数值判，别用 /max-age=0/ 子串——
+      // 那会把 Max-Age=0123（=123 秒，有效）误判成过期而错删。
+      const ma = /(?:^|;)\s*max-age\s*=\s*(\d+)/i.exec(raw)
+      if (ma && Number(ma[1]) <= 0) jar.delete(name)
       else jar.set(name, value)
     }
   }
@@ -108,8 +110,25 @@ export function createHttp({ fetchImpl = globalThis.fetch, jar = createJar(), ti
 }
 
 export function formToken(html) {
-  const m = /name="_token"\s+value="([^"]+)"/.exec(String(html ?? ""))
-  return m ? m[1] : ""
+  const src = String(html ?? "")
+  // 上游当前是 <input type="hidden" name="_token" value="...">，name 紧跟 value 才命中旧正则。
+  // 但属性换序（value 在 name 前）、中间插属性（name 与 value 之间夹 type）、单引号都会让旧正则漏掉，
+  // 上游模板微调即静默登录失败。这里逐个 input 标签解析，与属性顺序/引号无关。
+  const tagRe = /<input\b[^>]*>/gi
+  let m
+  while ((m = tagRe.exec(src))) {
+    const tag = m[0]
+    if (!/name\s*=\s*["']_token["']/i.test(tag)) continue
+    const v = /value\s*=\s*["']([^"']*)["']/i.exec(tag)
+    if (v) return v[1]
+  }
+  // 兼容 Laravel csrf-token meta 标签（部分页面用 meta 而非 hidden input）
+  const meta = /<meta\b[^>]*name\s*=\s*["']csrf-token["'][^>]*>/i.exec(src)
+  if (meta) {
+    const c = /content\s*=\s*["']([^"']*)["']/i.exec(meta[0])
+    if (c) return c[1]
+  }
+  return ""
 }
 
 export function pickApiKey(html) {

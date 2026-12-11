@@ -1472,3 +1472,38 @@ test("catalog 拉 /v1/models 的 user-agent 用真实插件版本，不再硬编
   assert.equal(ua, `magpie-freemodel/${ver}`, "catalog UA 必须与插件版本一致")
   assert.notEqual(ua, "magpie-freemodel/0.3")
 })
+
+// ===== 第十六轮：CSRF token 解析鲁棒性（BP）+ cookie Max-Age 误删（BS）=====
+test("formToken 与属性顺序/引号/中间属性无��，并兼容 csrf meta", async () => {
+  const { formToken } = await import("../src/http.mjs")
+  // 上游当前真实渲染
+  assert.equal(formToken('<input type="hidden" name="_token" value="T0K" autocomplete="off">'), "T0K")
+  // 属性换序：value 在 name 前
+  assert.equal(formToken('<input value="T0K" name="_token">'), "T0K")
+  // name 与 value 之间夹其它属性
+  assert.equal(formToken('<input name="_token" type="hidden" value="T0K">'), "T0K")
+  // 单引号
+  assert.equal(formToken("<input name='_token' value='T0K'>"), "T0K")
+  // csrf-token meta 标签
+  assert.equal(formToken('<meta name="csrf-token" content="T0K">'), "T0K")
+  assert.equal(formToken('<meta content="T0K" name="csrf-token">'), "T0K")
+  // 无 token
+  assert.equal(formToken("<div>nothing</div>"), "")
+  assert.equal(formToken(null), "")
+})
+
+test("cookie jar 按完整 Max-Age 数值判过期，不误删 Max-Age=0123", async () => {
+  const { createJar } = await import("../src/http.mjs")
+  const jar = createJar()
+  jar.absorb(["sid=abc; Max-Age=3600; Path=/"])
+  assert.equal(jar.get("sid"), "abc")
+  // Max-Age=0123 = 123 秒，有效，不得误删
+  jar.absorb(["sid=def; Max-Age=0123; Path=/"])
+  assert.equal(jar.get("sid"), "def", "Max-Age=0123 是有效 cookie，不能当过期删掉")
+  // Max-Age=0 真过期 → 删
+  jar.absorb(["sid=ghi; Max-Age=0; Path=/"])
+  assert.equal(jar.has("sid"), false, "Max-Age=0 应删除")
+  // 重新种入后正常
+  jar.absorb(["sid=jkl; Path=/"])
+  assert.equal(jar.get("sid"), "jkl")
+})

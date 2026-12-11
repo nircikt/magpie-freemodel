@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.17 — 2026-12-11（第十六轮自检：CSRF token 解析脆弱 + cookie Max-Age 误删）
+
+深审逆向核心 http.mjs（Cookie Jar / HTML 抠 token），按铁律先实测上游真实渲染再判，
+查出 **2 个问题（1 中 1 低）**。单测 70 → 72。
+
+- **BP（中）formToken 正则脆弱，上游模板微调即静默登录失败**：
+  旧正则 `name="_token"\s+value="..."` 要求 name 紧跟 value。实测上游当前是
+  `<input type="hidden" name="_token" value="..." autocomplete="off">`（type 在 name 前、
+  name 紧跟 value）所以今天能用；但对抗样本实测全 false：属性换序（value 在 name 前）、
+  name 与 value 之间夹 type、单引号、csrf-token meta 标签——���意一种都让 formToken 返回空，
+  登录/注册 CSRF 静默失败。修复：逐个 `<input>` 标签解析，先认 name="_token"（单双引号皆可）
+  再取该标签内 value（与属性顺序无关），并兼容 `<meta name="csrf-token" content="...">`。
+  复测真实登录页仍抠出 40 字符 token（无回归），四个对抗样本全部通过���
+- **BS（低）cookie jar 用 /max-age=0/ 子串判过期会误删 Max-Age=0123**：
+  `Max-Age=0123`（=123 秒，有效）含子串 "max-age=0" → 被当过期错删。
+  修复：正则提取完整数值 `max-age=(\d+)`，仅 `Number<=0` 才删。
+
+### 回归测试（新增 2 条）
+
+formToken：真实渲染 / 属性换序 / 中间插属性 / 单引号 / csrf meta（含 content 在前）/ 无 token / null。
+cookie jar：Max-Age=3600 保留 / Max-Age=0123 保留（不误删）/ Max-Age=0 删除 / 重新种入正常。
+
+单测 72 通过 / 自检 32 通过。
 ## 0.4.16 — 2026-12-11（第十五轮自检：已验证额度读不到的静默空窗 + catalog UA 版本漂移）
 
 深审 relay 错误映射尾段与 catalog、usage 边界，查出 **2 个中问题**。单测 68 → 70。
@@ -637,6 +660,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
