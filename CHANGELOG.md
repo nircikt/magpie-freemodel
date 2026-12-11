@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.28 — 2026-12-12（第二十七轮：修正 0.4.27 的误发布 + statusInfo 假额度真修复）
+
+**重要：0.4.27 是误发布**——当时把「改代码」与「commit/发版/重装」放进同一批并行调用，两个 edit 因 old_string 不匹配而失败，
+测试实际 97 通过 / 1 失败（JA 测试红），但发布流程照常执行，导致 v0.4.27 带着未修复的 bug 上GitHub。本版修正。
+
+- **JA（中）statusInfo 展示层 `?? 0` 重建假额度（真修复）**：
+  实际源码是 `const allow = Number(tg?.tokens_allowance ?? 0)`（0.4.27 声明改的行号/变量名与真实源码不符，
+  这也是当时 edit 失配的原因）。tg 读失败时 tg={error:"..."}，tokens_allowance 为 undefined → 0，
+  展示层断言「额度用完了」。修复：只在 Number.isFinite 且 >0 时取真实数值；
+  quota 缺值时返回 `{readFailed:true, note:"..."}` 描述状态，不再给假数字。
+- ** JA 测试断言对象修正**：statusInfo 实际返回 `out.quota`，不是 `out.tokensAllowance`（后者是旧结构），
+  旧断言导致测试恒红。改为断言 quota.readFailed / quota.allowance，并补对照（真实数值 → 数字 quota）。
+
+### 实测对照（验证铁律）
+- 修复前：`node --test` → 97 通过 / **1 失败**（JA 测试 AssertionError：应为 string，实际 undefined）。
+- 修复后：`node --test` → **98 通过 / 0 失败**；`node scripts/check.mjs` → 32/0。
+
+单测 98 通过 / 自检 32 通过。
 ## 0.4.27 — 2026-12-12（第二十六轮自检：statusInfo 展示层 ?? 0 重建假额度）
 
 深审 tools.mjs 全部 438 行（6 个工具实现）与 usage.mjs，查出 **1 个问题（中）**。单测 97 → 98。
@@ -880,6 +898,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

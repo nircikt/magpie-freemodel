@@ -2025,8 +2025,21 @@ test("statusInfo 在 tg 读失败且 meta 无额度时不得展示 0（JA）", a
     },
   })
   assert.equal(out.signedIn, true)
-  assert.notEqual(out.tokensAllowance, 0, "不得展示 0（0=用完了，会误导用户）")
-  assert.notEqual(out.tokensRemaining, 0, "不得展示 0")
-  assert.equal(typeof out.tokensAllowance, "string", "应为描述性兜底文案")
-  assert.match(out.tokensAllowance, /未知/)
+  assert.ok(out.quota, "quota 应存在（描述失败状态），不能是 null 假装正常")
+  assert.equal(out.quota.readFailed, true, "应标记额度读取失败")
+  assert.notEqual(out.quota.allowance, 0, "不得展示 0（0=用完了，会误导用户）")
+  assert.match(out.quota.note, /读取失败|兜底/)
+
+  // 对照：tg 有真实数值时必须正常产出数字 quota
+  const out2 = await statusInfo({
+    store,
+    fetchImpl: async (url) => {
+      if (url.includes("/api/telegram/status")) return new Response(JSON.stringify({ success: true, verified: true, tokens_allowance: 1000000, tokens_used: 250 }), { status: 200, headers: { "content-type": "application/json" } })
+      if (url.includes("/v1/models")) return new Response(JSON.stringify({ data: [{ id: "claude-haiku-5.5" }] }), { status: 200, headers: { "content-type": "application/json" } })
+      return new Response("", { status: 404 })
+    },
+  })
+  assert.equal(out2.quota.allowance, 1000000)
+  assert.equal(out2.quota.used, 250)
+  assert.equal(out2.quota.remaining, 999750)
 })

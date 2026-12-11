@@ -160,8 +160,13 @@ export async function statusInfo({ fetchImpl = globalThis.fetch, store = readSto
     models = null
   }
 
-  const allow = Number(tg?.tokens_allowance ?? 0)
-  const used = Number(tg?.tokens_used ?? 0)
+  // 第二十五轮 tgMeta 已不再把读失败写成 0；这里若用 ?? 0 兜底，tg={error:"..."} 时
+  // tokens_allowance 为 undefined → 0，等于在展示层重新断言「额度用完了」。只取真实有限数值。
+  const rawAllow = tg?.tokens_allowance
+  const rawUsed = tg?.tokens_used
+  const allowance = Number.isFinite(Number(rawAllow)) && Number(rawAllow) > 0 ? Number(rawAllow) : NaN
+  const used = Number.isFinite(Number(rawUsed)) && Number(rawUsed) >= 0 ? Number(rawUsed) : NaN
+  const remaining = Number.isFinite(allowance) && Number.isFinite(used) ? Math.max(0, allowance - used) : NaN
   const out = {
     signedIn: true,
     site: ORIGIN,
@@ -183,7 +188,9 @@ export async function statusInfo({ fetchImpl = globalThis.fetch, store = readSto
       ...(tg?.error ? { quotaReadFailed: true } : {}),
       ...(needsSession ? { needsSession: true, hint: NO_SESSION_HINT } : {}),
     },
-    quota: allow > 0 ? { allowance: allow, used, remaining: Math.max(0, allow - used) } : null,
+    quota: Number.isFinite(allowance) && Number.isFinite(used)
+      ? { allowance, used, remaining }
+      : { readFailed: true, note: "额度状态读取失败或未解锁，无法给出数字（0 表示已用完，不能用来兜底）" },
     models: models ? models.map((m) => m.id) : FREE_MODELS.map((m) => m.id),
     limits: FREE_LIMITS,
   }
