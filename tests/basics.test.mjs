@@ -1959,3 +1959,44 @@ test("solvePuzzle 参数异常带 captcha_broken 码（HC）", async () => {
   assert.ok(err)
   assert.equal(err.code, "captcha_broken", "参数异常要带 code，调用方能区分站点异常与答错")
 })
+
+// ===== 第二十五轮：tg 读失败把 false/0 固化进 metadata���IA）+ validateKey 只判 data 真值（IB）=====
+test("登录时 tg 读失败不得把「未解锁/额度 0」写进 metadata（IA）", async () => {
+  const { loginWithCookies, tgMeta } = await import("../src/auth.mjs")
+  const key = "fm_" + "b".repeat(40)
+  const html = '<html><script>var keys = [{"id":1,"name":"Default API Key","key":"' + key + '"}]</script></html>'
+  const fake = async (url) => {
+    if (url.includes("/api/telegram/status")) return new Response(JSON.stringify({ success: false, error: "User not found" }), { status: 200, headers: { "content-type": "application/json" } })
+    if (url.includes("/dashboard/api-keys")) return new Response(html, { status: 200, headers: { "content-type": "text/html" } })
+    if (url.endsWith("/dashboard")) return new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } })
+    throw new Error("unexpected " + url)
+  }
+  const out = await loginWithCookies({ cookies: "PHPSESSID=s1", fetchImpl: fake })
+  assert.equal(out.key, key)
+  assert.notEqual(out.metadata.tgVerified, false, "读失败不得断言「未解锁」")
+  assert.equal(out.metadata.tgReadFailed, true, "应如实标记读取失败")
+  assert.equal(out.metadata.tokensAllowance, undefined, "读失败不得写额度 0（0=用完了）")
+
+  // 读成功但缺额度字段：也不得写 0
+  const m = tgMeta({ verified: true })
+  assert.equal(m.tgVerified, true)
+  assert.equal(m.tokensAllowance, undefined, "缺 allowance 不得写 0")
+  // 读成功且字段齐全：正常落库
+  const m2 = tgMeta({ verified: true, tokens_allowance: 1000000, tokens_used: 500 })
+  assert.equal(m2.tokensAllowance, 1000000)
+  assert.equal(m2.tokensUsed, 500)
+  // null -> 只标失败
+  assert.deepEqual(tgMeta(null), { tgReadFailed: true })
+})
+
+test("validateKey 要求 data 是数组，畸形信封不算有效 Key（IB）", async () => {
+  const { sessionClient } = await import("../src/client.mjs")
+  const mk = (payload) => sessionClient({ fetchImpl: async () => new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } }) })
+  const bad1 = await mk({ data: {} }).validateKey("fm_" + "c".repeat(40))
+  assert.equal(bad1.ok, false, "data:{} 不得当成有效 Key")
+  const bad2 = await mk({ data: "abc" }).validateKey("fm_" + "c".repeat(40))
+  assert.equal(bad2.ok, false, "data 字符串不得当成有效 Key")
+  const good = await mk({ data: [{ id: "gpt-6.2-astra" }] }).validateKey("fm_" + "c".repeat(40))
+  assert.equal(good.ok, true)
+  assert.equal(good.models.length, 1)
+})

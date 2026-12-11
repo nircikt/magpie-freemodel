@@ -203,7 +203,9 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
     const res = await request("GET", "/v1/models", {
       headers: { Accept: "application/json", Authorization: `Bearer ${String(key).trim()}` },
     })
-    if (res.status === 200 && res.json?.data) return { ok: true, models: res.json.data }
+    // data 必须是数组：只判真值时，畸形信封（data:{} / data:"..."）也被当成「Key 有效」，
+    // 登录会成功但 models.length 变成 undefined/字符串长度，metadata.models 是假数字
+    if (res.status === 200 && Array.isArray(res.json?.data)) return { ok: true, models: res.json.data }
     return { ok: false, status: res.status, body: res.text?.slice(0, 200) ?? "" }
   }
 

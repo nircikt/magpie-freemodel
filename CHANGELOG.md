@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.26 — 2026-12-12（第二十五轮自检：tg 读失败固化假状态 + validateKey 畸形信封）
+
+深审 auth.mjs 全部 453 行（四种登录入口 / 凭据归一化 / 邮箱与深链抠取）与 client.mjs 校验路径，查出 **2 个问题（1 高 1 低）**。单测 95 → 97。
+
+- **IA（高）tg 读取失败时把「未解锁 / 额度 0」固化进 metadata**：
+  三个登录入口都写 `tgVerified: Boolean(tg?.verified)` 与 `tokensAllowance: Number(tg?.tokens_allowance ?? 0)`。
+  tg 瞬时读失败（tg=null）时等于断言「未解锁、额度 0」并**落库**，之后 usage 卡片一直显示「未解锁」，
+  已解锁账号被长期误报（与第二十一轮 EC 同一类，但发生在登录落库处，影响更持久）。
+  修复：抽出共用的 `tgMeta(tg)`——读失败只写 `tgReadFailed: true`；读成功但缺字段也不写 0；
+  只有真实有限数值才落 allowance/used。三处统一调用，避免改一处漏两处。
+- **IB（低）validateKey 只判 `data` 真值**：
+  `data:{}` / `data:"abc"` 这类畸形信封也被当成「Key 有效」，登录成功但 `metadata.models` 是
+  undefined 或字符���长度（假数字）。修复：要求 `Array.isArray(res.json.data)`。
+
+### 回归测试（新增 2 条）
+
+IA：loginWithCookies 在 tg 返回 success:false 时，metadata 不得有 tgVerified:false / tokensAllowance:0，
+必须有 tgReadFailed:true；tgMeta 三态（缺字段���写 0 / 齐全正常落库 / null 只标失败）。
+IB：validateKey 对 data:{} 与 data:"abc" 都判 ok:false，正常数组 ok:true。
+
+单测 97 通过 / 自检 32 通过。
 ## 0.4.25 — 2026-12-12（第二十四轮自检：缺 PLTE 产黑图 + verify HTTP 错误烧尝试 + 参数异常无码）
 
 深审 captcha.mjs（拼图求解/拟人轨迹/提交循环）与 png.mjs（手写解码器），查出 **3 个问题（1 中高 2 中）**。单测 92 → 95。
@@ -842,6 +863,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

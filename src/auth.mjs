@@ -70,6 +70,20 @@ export function uidFromStart(start) {
   return m ? m[1] : ""
 }
 
+// tg 读取结果 -> metadata 片段（三个登录入口共用，避免改一处漏两处）。
+// 读失败/缺字段时**不写** tgVerified / tokensAllowance：写 false / 0 等于断言「未解锁 / 额度用完」，
+// 会把一次瞬时读失败固化成错误状态，之后 usage 卡片一直显示「未解锁」（dsh-plugin-dev V3：
+// 缺值用描述性兜底，禁止 ?? 0 拼数字）。
+export function tgMeta(tg) {
+  if (!tg || typeof tg !== "object") return { tgReadFailed: true }
+  const out = { tg, tgVerified: tg.verified === true }
+  const allow = Number(tg.tokens_allowance)
+  const used = Number(tg.tokens_used)
+  if (Number.isFinite(allow) && allow > 0) out.tokensAllowance = allow
+  if (Number.isFinite(used) && used >= 0) out.tokensUsed = used
+  return out
+}
+
 // 用 fm_ 密钥直接完成登录
 export async function loginWithKey({ key, fetchImpl = globalThis.fetch }) {
   const clean = String(key ?? "").trim().replace(/^Bearer\s+/i, "")
@@ -131,10 +145,7 @@ export async function loginWithPassword({ email, password, fetchImpl = globalThi
       cookies: client.cookies(),
       ...(uidFromStart(link?.start) ? { uid: uidFromStart(link?.start) } : {}),
       ...(link ? { tgVerifyUrl: link.url, tgStart: link.start, tgBot: link.bot } : {}),
-      tg: tg ?? undefined,
-      tgVerified: Boolean(tg?.verified),
-      tokensAllowance: Number(tg?.tokens_allowance ?? 0),
-      tokensUsed: Number(tg?.tokens_used ?? 0),
+      ...tgMeta(tg),
       plan: "free",
       savedAt: new Date().toISOString(),
       site: ORIGIN,
@@ -172,10 +183,7 @@ export async function registerAccount({ name, email, password, phone = "", fetch
       cookies: client.cookies(),
       ...(uidFromStart(link?.start) ? { uid: uidFromStart(link?.start) } : {}),
       ...(link ? { tgVerifyUrl: link.url, tgStart: link.start, tgBot: link.bot } : {}),
-      tg: tg ?? undefined,
-      tgVerified: Boolean(tg?.verified),
-      tokensAllowance: Number(tg?.tokens_allowance ?? 0),
-      tokensUsed: Number(tg?.tokens_used ?? 0),
+      ...tgMeta(tg),
       plan: "free",
       savedAt: new Date().toISOString(),
       site: ORIGIN,
@@ -267,11 +275,8 @@ export async function loginWithCookies({ cookies, fetchImpl = globalThis.fetch }
       ...(uidFromStart(link?.start) ? { uid: uidFromStart(link?.start) } : {}),
       authVia: "browser",
       ...(link ? { tgVerifyUrl: link.url, tgStart: link.start, tgBot: link.bot } : {}),
-      tg: tg ?? undefined,
-      tgVerified: Boolean(tg?.verified),
+      ...tgMeta(tg),
       tgUsername: tg?.telegram_username ?? "",
-      tokensAllowance: Number(tg?.tokens_allowance ?? 0),
-      tokensUsed: Number(tg?.tokens_used ?? 0),
       plan: "free",
       savedAt: new Date().toISOString(),
       site: ORIGIN,
