@@ -2107,3 +2107,62 @@ test("真过载/空答案仍然被正确识别（KA 对照，防守卫过宽）"
   assert.ok(cooldownStore.size > 0, "真过载必须熔断")
   assert.ok(calls >= 1)
 })
+
+// ===== 第二十九轮：注册把密码 trim 了（LA，高）+ offset 越界静默返回一堆 0（LB）=====
+test("registerMany 不得 trim 密码，必须原值传给上游与账本（LA）", async () => {
+  const { registerMany } = await import("../src/tools.mjs")
+  const { mkdtempSync, readFileSync: rf, rmSync } = await import("node:fs")
+  const { tmpdir: td } = await import("node:os")
+  const { join: jn } = await import("node:path")
+  const dir = mkdtempSync(jn(td(), "fm-la-"))
+  const ledger = jn(dir, "accounts.json")
+  const seen = [];
+  const rawPw = "  pass1234  "
+  try {
+    const out = await registerMany({
+      accounts: [{ email: "a@" + "ex.com", password: rawPw }],
+      accountsPath: ledger,
+      registerImpl: async ({ email, password }) => {
+        seen.push({ email, password })
+        return { type: "success", key: "fm_" + "g".repeat(40), metadata: { email, tgVerifyUrl: "" } }
+      },
+    })
+    assert.equal(out.ok, true)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].password, rawPw, "传给上游的密码必须是原值，不能 trim")
+    const rows = JSON.parse(rf(ledger, "utf8"))
+    assert.equal(rows[0].password, rawPw, "账本里的密码也��须是原值")
+    assert.ok(!String(out.results[0].key ?? "").includes("g".repeat(20)), "回显必须打码")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("registerMany 全空白密码仍判缺参数，纯空格不算有效密码（LA 对照）", async () => {
+  const { registerMany } = await import("../src/tools.mjs")
+  let called = 0
+  const out = await registerMany({
+    accounts: [{ email: "b@" + "ex.com", password: "    " }],
+    accountsPath: "unused-should-not-write.json",
+    registerImpl: async () => { called += 1; return { type: "success", key: "fm_" + "h".repeat(40), metadata: {} } },
+  })
+  assert.equal(called, 0, "全空白密码不得真的去注册")
+  assert.equal(out.results[0].ok, false)
+  assert.match(out.results[0].error, /缺 email 或 password/)
+})
+
+test("registerMany offset 越界给可读错误，不再静默返回一堆 0（LB）", async () => {
+  const { registerMany } = await import("../src/tools.mjs")
+  let called = 0
+  const out = await registerMany({
+    accounts: [{ email: "c@" + "ex.com", password: "pass1234" }],
+    offset: 5,
+    accountsPath: "unused2.json",
+    registerImpl: async () => { called += 1; return { type: "success", key: "fm_" + "i".repeat(40), metadata: {} } },
+  })
+  assert.equal(called, 0)
+  assert.equal(out.ok, false)
+  assert.ok(out.error, "必须有可读错误")
+  assert.match(out.error, /offset=5 超出范围/)
+  assert.match(out.error, /只有 1 条/)
+})

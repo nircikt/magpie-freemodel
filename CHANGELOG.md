@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.30 — 2026-12-12（第二十九轮自检：注册静默改写密码 + offset 越界静默返回 0）
+
+深审 index.mjs 全部 248 行（loader / 契约接线 / 6 个工具的 args 与 abort 透传）、tools.mjs 尾部（keys/referral/registerMany）与 checkin.mjs 67 行，查出 **2 个问题（1 高 1 中）**。单测 100 → 103。
+
+- **LA（高）registerMany 把密码 trim 了，登录入口却不 trim**：
+  `const password = String(item.password ?? "").trim()` —— 用 `" pass1234 "` 注册时，
+  上游存的是 `pass1234`，账本也存 trim 后的值；而 `loginWithPassword` / `registerAccount`
+  用的是 `String(password ?? "")`（**不 trim**）。用户拿自己设的原密码去登录必然失败，
+  且没有任何提示说密码被改过。凭据被静默改写是最难排查的一类。
+  修复：trim 只用于判「是否为空」（`!password.trim()`），传给上游与账本的一律是原值。
+- **LB（中）offset 越界静默返回一堆 0**：
+  `offset >= accounts.length` 时 slice 出空数组 → `{ok:false, registered:0, remaining:0, nextOffset:null}`，
+  没有任何 error。调用方以为「注册失败」，实际是「起点传错了」。
+  修复：越界直接给可读错误 `offset=N 超出范围：accounts 只有 M 条（有效 offset 为 0..M-1）`。
+
+### 回归测试（新增 3 条）+ 前后对照（验证铁律）
+
+LA 正例：密码 `"  pass1234  "` → registerImpl 收到的与账本写入的都必须是原值；回显仍打码。
+LA 对照：全空白密�� `"    "` 仍判「缺 email 或 password」，不得真的去注册。
+LB：offset=5 / accounts 1 条 → ok:false 且 error 含「offset=5 超出范围」「只有 1 条」，registerImpl 零调用。
+
+- 修复前（临时改回 trim + 关掉越界守卫复现）：**101 通过 / 2 失败**，
+  AssertionError「传给上游的密码必须是原值，不能 trim」与「必须有可读错误」。
+- 修复后：**103 通过 / 0 失败**；`node scripts/check.mjs` → **32 / 0**。
+
+单测 103 通过 / 自检 32 通过。
 ## 0.4.29 — 2026-12-12（第二十八轮自检：成功回答被当错误体做关键词匹配）
 
 深审 relay.mjs 全部 936 行（错误翻译 / 降级链 / 闸门 / 看门狗 / 目录缓存）与 http.mjs 169 行，查出 **1 个高危问题**。单测 98 → 100。
@@ -923,6 +949,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

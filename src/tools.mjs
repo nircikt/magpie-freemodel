@@ -373,6 +373,15 @@ export async function registerMany({
   // offset 可能来自脚本的数字字符串（"2"）：Number.isInteger("2") 为 false，静默归 0 会重复注册同一批
   const offsetNum = Number(offset)
   const start = Number.isInteger(offsetNum) && offsetNum > 0 ? offsetNum : 0
+  // offset 越界时旧代码 slice 出空数组 → 返回 ok:false + 一堆 0，没有任何解释，
+  // 调用方以为「注册失败」而实际是「起点传错了」。给可读错误。
+  if (accounts.length > 0 && start >= accounts.length) {
+    return {
+      ok: false,
+      error: `offset=${start} 超出范围：accounts 只有 ${accounts.length} 条（有效 offset 为 0..${accounts.length - 1}）`,
+      results: [], registered: 0, processed: 0, remaining: 0, nextOffset: null,
+    }
+  }
   const slice = accounts.slice(start, start + perCall)
   const deadline = Date.now() + budgetMs
   const results = []
@@ -384,8 +393,11 @@ export async function registerMany({
       break
     }
     const email = String(item.email ?? "").trim()
-    const password = String(item.password ?? "").trim()
-    if (!email || !password) {
+    // 密码绝不能 trim：注册时 trim 会把 " pass1234 " 变成 "pass1234" 存进上游，
+    // 而登录入口（loginWithPassword / registerAccount）不 trim → 用户用原密码登录必然失败。
+    // trim 只用来判「是否为空」，传给上游和账本的必须是原值。
+    const password = String(item.password ?? "")
+    if (!email || !password.trim()) {
       results.push({ email, ok: false, error: "缺 email 或 password" })
       continue
     }
