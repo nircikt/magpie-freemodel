@@ -63,6 +63,13 @@ export function telegramLink(html) {
   }
 }
 
+// 深链的 start 形如 verify_fm_<uid>_<hash>，uid 是账号真实 ID：
+// 不解析的话 metadata.uid 全库没人写，statusInfo 只能拿 key 指纹冒充 uid
+export function uidFromStart(start) {
+  const m = /^verify_fm_(\d+)_/.exec(String(start ?? ""))
+  return m ? m[1] : ""
+}
+
 // 用 fm_ 密钥直接完成登录
 export async function loginWithKey({ key, fetchImpl = globalThis.fetch }) {
   const clean = String(key ?? "").trim().replace(/^Bearer\s+/i, "")
@@ -122,6 +129,7 @@ export async function loginWithPassword({ email, password, fetchImpl = globalThi
       email: mail,
       apiKey: key,
       cookies: client.cookies(),
+      ...(uidFromStart(link?.start) ? { uid: uidFromStart(link?.start) } : {}),
       ...(link ? { tgVerifyUrl: link.url, tgStart: link.start, tgBot: link.bot } : {}),
       tg: tg ?? undefined,
       tgVerified: Boolean(tg?.verified),
@@ -162,6 +170,7 @@ export async function registerAccount({ name, email, password, phone = "", fetch
       email: mail,
       apiKey: key,
       cookies: client.cookies(),
+      ...(uidFromStart(link?.start) ? { uid: uidFromStart(link?.start) } : {}),
       ...(link ? { tgVerifyUrl: link.url, tgStart: link.start, tgBot: link.bot } : {}),
       tg: tg ?? undefined,
       tgVerified: Boolean(tg?.verified),
@@ -255,6 +264,7 @@ export async function loginWithCookies({ cookies, fetchImpl = globalThis.fetch }
       ...(email ? { email } : {}),
       apiKey: key,
       cookies: client.cookies(),
+      ...(uidFromStart(link?.start) ? { uid: uidFromStart(link?.start) } : {}),
       authVia: "browser",
       ...(link ? { tgVerifyUrl: link.url, tgStart: link.start, tgBot: link.bot } : {}),
       tg: tg ?? undefined,

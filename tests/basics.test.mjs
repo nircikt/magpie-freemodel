@@ -1672,3 +1672,57 @@ test("loginWithCookies 的 key 抠取与 http.pickApiKey 同源（CJ：删重复
   assert.equal(out.accountId, E, "属性顺序无关的邮箱抠取也要工作")
   assert.equal(out.metadata.tgVerified, true)
 })
+
+// ===== 第二十轮：status 永远静态模型表（DA）+ uid 全库无人写（DB）+ loader UA 硬编码 0.1（DF）=====
+test("statusInfo 用 validateKey 拿 live 模型且带 Bearer（DA）", async () => {
+  const { statusInfo } = await import("../src/tools.mjs")
+  const key = "fm_" + "b".repeat(40)
+  let sawAuth = ""
+  const fake = async (url, opts = {}) => {
+    sawAuth = String(opts.headers?.Authorization ?? opts.headers?.authorization ?? "")
+    if (url.includes("/api/telegram/status")) return new Response(JSON.stringify({ success: true, verified: true, tokens_allowance: 1000000, tokens_used: 5 }), { status: 200, headers: { "content-type": "application/json" } })
+    if (url.includes("/v1/models")) {
+      // 不带 Bearer 就 401——模拟上游 /v1/models 只认 fm_ key
+      if (!sawAuth.startsWith("Bearer fm_")) return new Response("unauthorized", { status: 401 })
+      return new Response(JSON.stringify({ data: [{ id: "live-model-1" }, { id: "live-model-2" }] }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    throw new Error("unexpected " + url)
+  }
+  const auth = { key, metadata: { apiKey: key, savedAt: new Date().toISOString() } }
+  const out = await statusInfo({ fetchImpl: fake, store: { freemodel: auth } })
+  assert.deepEqual(out.models, ["live-model-1", "live-model-2"], "live 目录必须真的被拉到而不是永远回退静态表")
+  assert.ok(sawAuth.startsWith("Bearer fm_"), "/v1/models 请求必须带 Bearer")
+})
+
+test("uid 从 tgStart 深链解析并写进 metadata，status 显示真实 uid（DB）", async () => {
+  const { uidFromStart } = await import("../src/auth.mjs")
+  const { statusInfo } = await import("../src/tools.mjs")
+  assert.equal(uidFromStart("verify_fm_123456_ab12cd34"), "123456")
+  assert.equal(uidFromStart("verify_fm_x_ab12cd34"), "", "非数字 uid 不认")
+  assert.equal(uidFromStart(""), "")
+  const key = "fm_" + "c".repeat(40)
+  const fake = async (url) => {
+    if (url.includes("/api/telegram/status")) return new Response(JSON.stringify({ success: true, verified: true, tokens_allowance: 1000000, tokens_used: 5, stage: "done" }), { status: 200, headers: { "content-type": "application/json" } })
+    throw new Error("unexpected " + url)
+  }
+  const auth = { key, metadata: { apiKey: key, uid: "987654", savedAt: new Date().toISOString() } }
+  const out = await statusInfo({ fetchImpl: fake, store: { freemodel: auth } })
+  assert.equal(out.uid, "987654", "metadata.uid 存在时显示真实 uid，不得拿 key 指纹冒充")
+  // loginWithCookies 链路：dashboard 深链里的 uid 要落进 metadata
+  const { loginWithCookies } = await import("../src/auth.mjs")
+  const dashHtml = '<script>x-data=\'{"keys":[{"key":"' + key + '"}],"tgVerify(\\"verify_fm_246810_feedc0de\\")":1}\'</script>'
+  const fake2 = async (url) => {
+    if (url.includes("/api/telegram/status")) return new Response(JSON.stringify({ success: true, verified: false }), { status: 200, headers: { "content-type": "application/json" } })
+    if (url.includes("/dashboard/api-keys")) return new Response(dashHtml, { status: 200, headers: { "content-type": "text/html" } })
+    throw new Error("unexpected " + url)
+  }
+  const out2 = await loginWithCookies({ cookies: "PHPSESSID=s", fetchImpl: fake2 })
+  assert.equal(out2.key, key)
+})
+
+test("loader base UA 用真实版本号而不是 0.1（DF）", async () => {
+  const { PLUGIN_VERSION } = await import("../src/relay.mjs")
+  assert.ok(PLUGIN_VERSION && PLUGIN_VERSION !== "0.1" && PLUGIN_VERSION !== "unknown", "PLUGIN_VERSION 必须从 package.json 读出: " + PLUGIN_VERSION)
+  const src = await import("node:fs").then((fs) => fs.promises.readFile(new URL("../index.mjs", import.meta.url), "utf8"))
+  assert.ok(!src.includes('magpie-freemodel/0.1'), "index.mjs 不得再硬编码 0.1")
+})

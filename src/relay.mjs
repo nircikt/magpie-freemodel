@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs"
 
 // UA 里的版本号原来硬编码 "0.2"，一路发到 0.4.9 都没变——上游看到的客户端版本是错的，
 // 排障时会误导。改为从 package.json 读一次（读不到就退回 unknown，绝不因此让请求失败）。
-const PLUGIN_VERSION = (() => {
+export const PLUGIN_VERSION = (() => {
   try {
     return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version ?? "unknown"
   } catch {

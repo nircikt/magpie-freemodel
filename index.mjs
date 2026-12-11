@@ -9,7 +9,7 @@
 //   · 签到 hook：不造假签到，如实回读「本月剩余额度 / 未解锁提醒」
 
 import { freeModelAuth, keyOf } from "./src/auth.mjs"
-import { createCatalog, createRelay } from "./src/relay.mjs"
+import { createCatalog, createRelay, PLUGIN_VERSION } from "./src/relay.mjs"
 import { createUsageReader } from "./src/usage.mjs"
 import { createCheckinHook } from "./src/checkin.mjs"
 import { keysInfo, referralInfo, registerMany, statusInfo, unlockInfo, usageInfo } from "./src/tools.mjs"
@@ -91,7 +91,8 @@ export const FreeModelPlugin = async (ctx = {}, options = {}) => {
         const base = {
           baseURL: BASE,
           apiKey: "",
-          headers: { "user-agent": "magpie-freemodel/0.1" },
+          // 第十五轮修 catalog 的 0.3 时漏了这里：base UA 还停在 0.1，与 relay/catalog 两个出口不一致
+          headers: { "user-agent": `magpie-freemodel/${PLUGIN_VERSION}` },
         }
         let auth = null
         try {

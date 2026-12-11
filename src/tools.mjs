@@ -150,7 +150,12 @@ export async function statusInfo({ fetchImpl = globalThis.fetch, store = readSto
 
   let models = null
   try {
-    models = key ? await client.models() : null
+    // client.models() 不带 Authorization，/v1/models 只认 fm_ Bearer → 永远 401，
+    // live 目录名存实亡。validateKey 才带 key。
+    if (key) {
+      const vr = await client.validateKey(key)
+      models = vr?.ok ? vr.models : null
+    }
   } catch {
     models = null
   }

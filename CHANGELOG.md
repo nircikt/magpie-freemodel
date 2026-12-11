@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.21 — 2026-12-12（第二十轮自检：status 模型表名存实亡 + uid 全库无人写 + loader UA 残留）
+
+深审 tools.mjs 全文 + index.mjs 装配层，查出 **3 个问题（2 中 1 低）**。单测 79 → 82。
+
+- **DA（中）statusInfo 的 live 模型列表名存实亡**：
+  `client.models()` 不带 Authorization，而 /v1/models 只认 fm_ Bearer（cookies 不算）→
+  永远 401 → status 工具的模型列表永远回退静态表（与「真实目录一律 catalog.read()」铁律相悖）。
+  修复：改用 `client.validateKey(key)`（带 Bearer）取 live 列表，失败才回退静态表。
+- **DB（中）metadata.uid 全库没有任何写入点**：
+  auth.mjs 顶部注释声称 metadata 含 uid，uidOf 也读它——但三种登录路径都没写过它，
+  statusInfo 只能拿 key 指纹冒充 uid。uid 其实就在 TG 深链 start 里（verify_fm_<uid>_<hash>）。
+  修复：新增 `uidFromStart()`，三种登录（密码/注册/会话导入）都把 uid 落进 metadata。
+- **DF（低）loader base UA 硬编码 magpie-freemodel/0.1**：
+  第十五轮 BN 修 catalog 的 0.3 时漏了 index.mjs 装配层这一处，三个出口版本不一致。
+  修复：relay 导出 PLUGIN_VERSION（单一来源），index.mjs 引用之。
+
+### 回归测试（新增 3 条）
+
+DA：无 Bearer 的 /v1/models 返回 401 的假 fetchImpl 下，status 仍必须拿到 live 模型列表且
+请求确实带 Bearer（证明旧代码必挂、新代码真走通）。
+DB：uidFromStart 三态（数字 uid / 非数字不认 / 空）；metadata.uid 存在时 status 显示真实 uid；
+loginWithCookies 链路 fm_ 抠取不受影响。
+DF：PLUGIN_VERSION 必须从 package.json 读出；index.mjs 源码不得再含 magpie-freemodel/0.1。
+
+单测 82 通过 / 自检 32 通过。
 ## 0.4.20 — 2026-12-12（第十九轮自检：pickEmail 同款脆弱正则 + pickApiKey 重复实现）
 
 深审 auth.mjs（四种登录入口、登录态归一化、会话导入），查出 **2 个问题（1 中 1 低）**。单测 77 → 79。
@@ -724,6 +749,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 
