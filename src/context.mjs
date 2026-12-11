@@ -104,8 +104,11 @@ export function modelEntryFromApi(m) {
   // tool_call / vision / reasoning 全判 false——而实时目录是正常路径（catalog 成功时），
   // 等于宿主不给这些模型发 tools、不发图，功能全废。
   // 正解：上游显��给了就用上游；没给就用静态实测表兜底（未知模型保守默认）。
-  const hasCaps = Array.isArray(m?.capabilities)
-  const hasMods = Array.isArray(m?.input_modalities)
+  // 空数组 = 「没声明」，不是「声明没有」：capabilities:[] 若当成显式声明会把 tool_call/reasoning
+  // 判 false（宿主不发 tools）；input_modalities:[] 会让 input.text=false（模型被踢出 chat 列表）。
+  // 两者都必须与「字段缺失」一样走静态实测表兜底，只有非空数组才算上游真的表了态。
+  const hasCaps = Array.isArray(m?.capabilities) && m.capabilities.length > 0
+  const hasMods = Array.isArray(m?.input_modalities) && m.input_modalities.length > 0
   const caps = hasCaps ? m.capabilities : []
   const mods = hasMods
     ? m.input_modalities

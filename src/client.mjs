@@ -158,6 +158,11 @@ export function sessionClient({ fetchImpl = globalThis.fetch, cookies = {}, rand
     } catch {
       logs = null
     }
+    if (data.status === 302 || /\/login/.test(data.location || "")) {
+      // 会话失效跳登录页：与 telegramStatus 同口径报 session_required，
+      // 否则 usageInfo 只看到「HTTP 302 upstream_error」，漏掉 needsSession 提示
+      throw new FreeModelError("会话已失效，请重新登录 FreeModel", { status: 401, code: "session_required" })
+    }
     if (data.status !== 200 || !data.json) {
       throw new FreeModelError(`读取用量失败：HTTP ${data.status}`, { status: 502, code: "upstream_error" })
     }

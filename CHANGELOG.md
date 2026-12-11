@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.23 — 2026-12-12（第二十二轮自检：空数组关能力 + usage 会话失效口径）
+
+深审 context.mjs 模型条目映射 + client.mjs 会话客户端，查出 **2 个问题（1 中 1 低）**。单测 88 → 90。
+
+- **FA（中）modelEntryFromApi 把空数组当成「上游显式声明」**：
+  `capabilities:[]` → tool_call/reasoning 判 false（宿主不给这些模型发 tools）；
+  `input_modalities:[]` → input.text=false（模型被踢出 chat 列表）。空数组是「没声明」不是「声明没有」，
+  应与字段缺��一样走静态实测表兜底。修复：hasCaps/hasMods 都加 length>0 判定，只有非空数组才算上游表态。
+  （上轮子代理标注「需上游证据」的那条，本轮从逻辑确证：空数组必然误关能力。）
+- **FB（低）client.usage 会话失效 302 报 upstream_error 而非 session_required**：
+  用量端点跳登录页时旧代码抛「HTTP 302 upstream_error」，usageInfo 的 needsSession 判定漏掉这条路径
+  （telegramStatus 同场景报 session_required，口径不一致）。修复：302/跳 login 统一报 session_required。
+
+### 回归测试（新增 2 条）
+
+FA：已知模型空数组仍 toolcall/vision/text 全 true；未知模型空数组保守 text+toolcall；上游非空数组仍以上游为准（只给 text 不硬塞 image）。
+FB：usage 端点 302→login 必须抛 session_required。
+
+单测 90 通过 / 自检 32 通过。
 ## 0.4.22 — 2026-12-12（第二十一轮自检：range 静默改写 + 签到假数字 + offset 归 0 + cookie 删除/预取消/resetsAt）
 
 深审 index.mjs 工具装配层 + checkin.mjs，并派独立子代理核查 context/http/usage，共查出 **6 个问题（3 中 3 低）**。单测 82 → 88。
@@ -782,6 +801,7 @@ PNG filter 0-4 与 colorType 0/2/3/4/6 还原正确、隔行图明确拒绝；
 - `scripts/check.mjs`：28 项交付自检（manifest/图标/单工厂导出/模型声明形态/工具 schema/无浏览器全局/无本机路径/无明文密钥）。
 - 回归测试 13 → **17** 条：加「5xx 与连接失败不重试」「目录 inflight 去重 + 失败 30 s」「usage 失败 5 s」「注册分批」。
 - **契约漂移**：2026-12-10 复核 `/v1/models`，`gpt-6-luna` 已被站点下线，静态兜底表改为当前 5 个模型。
+
 
 
 

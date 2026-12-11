@@ -1830,3 +1830,36 @@ test("buildUsage 不再编造随 range 漂移的 resetsAt（EH）", async () => 
   assert.equal(a.windows.length, 1, "额度窗口仍正常")
   assert.match(a.windows[0].display, /999,000 \/ 1,000,000/)
 })
+
+// ===== 第二十二轮：空数组当显式声明关掉能力（FA）+ usage 302 漏 session_required（FB）=====
+test("modelEntryFromApi 空 capabilities/input_modalities 走兜底而非关能力（FA）", async () => {
+  const { modelEntryFromApi } = await import("../src/context.mjs")
+  // 已知模型 + 上游给空数组：不得把 tool_call/vision 判 false
+  const e1 = modelEntryFromApi({ id: "gpt-6.2-astra", capabilities: [], input_modalities: [] })
+  assert.equal(e1.toolcall, true, "空 capabilities 不得关掉 tools")
+  assert.equal(e1.tool_call, true)
+  assert.equal(e1.capabilities.input.text, true, "空 input_modalities 不得让模型失去文本输入（会被踢出 chat）")
+  assert.equal(e1.capabilities.input.image, true, "已知 vision 模型空数组时仍按静态表给 image")
+  assert.equal(e1.capabilities.reasoning, true)
+  // 未知模型 + 空数组：保守默认 text + toolcall true
+  const e2 = modelEntryFromApi({ id: "brand-new-model", capabilities: [], input_modalities: [] })
+  assert.equal(e2.capabilities.input.text, true)
+  assert.equal(e2.toolcall, true)
+  // 上游非空数组仍以上游为准
+  const e3 = modelEntryFromApi({ id: "gpt-6.2-astra", capabilities: ["tools"], input_modalities: ["text"] })
+  assert.equal(e3.capabilities.input.image, false, "上游显式只给 text 时不得硬塞 image")
+  assert.equal(e3.toolcall, true)
+})
+
+test("client.usage 会话失效 302 报 session_required（FB）", async () => {
+  const { sessionClient } = await import("../src/client.mjs")
+  const fake = async (url) => {
+    if (url.includes("/dashboard/usage/data")) return new Response("", { status: 302, headers: { location: "https://freemodel.in/login" } })
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const c = sessionClient({ fetchImpl: fake })
+  let err = null
+  try { await c.usage("7d") } catch (e) { err = e }
+  assert.ok(err, "302 跳登录必须抛错")
+  assert.equal(err.code, "session_required", "应报 session_required 而非 upstream_error，usageInfo 才能给 needsSession")
+})
