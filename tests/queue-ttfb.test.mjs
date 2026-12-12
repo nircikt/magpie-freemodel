@@ -16,6 +16,35 @@ function options(extra = {}) {
   return { getAuth: async () => ({ key: 'fm_' + 'QueueRegression'.repeat(3) }), cooldownStore: new Map(), sleepImpl: async () => {}, ...extra }
 }
 
+test('pre-aborted signal exits the queue immediately (R18-1)', async () => {
+  await withFastTtfb(async () => {
+    const nativeSetTimeout = globalThis.setTimeout
+    const longTimers = []
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === 45_000) { longTimers.push({ fn, ms }); return { unref() {} } }
+      return nativeSetTimeout(fn, ms, ...args)
+    }
+    try {
+      const ac = new AbortController()
+      ac.abort()
+      const relay = createRelay(options({
+        gateStore: () => async (signal) => {
+          // This mirrors the real internal makeGate: an already-aborted signal must be
+          // rejected at the door, not parked behind QUEUE_MAX_WAIT_MS's 45 s timer.
+          if (signal?.aborted) throw Object.assign(new Error('aborted before queueing'), { name: 'AbortError' })
+          await delay(5)
+          return () => {}
+        },
+      }))
+      const t0 = Date.now()
+      const res = await relay(url, { ...request, signal: ac.signal })
+      assert.equal(res.status, 499, '宿主已取消的请求必须立刻返回 499')
+      assert.ok(Date.now() - t0 < 1000, `不得排 45 秒，实测 ${Date.now() - t0}ms`)
+      assert.equal(longTimers.length, 0, '不得注册 45 秒排队定时器')
+    } finally { globalThis.setTimeout = nativeSetTimeout }
+  })
+})
+
 test('queue wait does not consume upstream TTFB budget', async () => {
   await withFastTtfb(async () => {
     const cooldown = new Map()

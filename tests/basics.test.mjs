@@ -1419,6 +1419,35 @@ test("buildUsage tg 读取失败且无 meta 验证态时不误报「未解锁」
   assert.ok(metaVerified.windows.some((w) => w.limit === 1000000 && w.amount === 500000), "meta 兜底应给真实 used/limit")
 })
 
+test("buildUsage 以上游此刻的 verified 为准，陈旧 meta 不得覆盖（R18-2）", async () => {
+  const { buildUsage } = await import("../src/usage.mjs")
+  // 生产现场：换绑/撤销后上游回 verified:false，meta 里还留着上次的 tgVerified:true，
+  // 旧写法 `tg?.verified || meta.tgVerified` 让卡面继续显示「已解锁 1M/月」。
+  const stale = buildUsage({
+    auth: { key: "fm_" + "d".repeat(40), metadata: { tgVerified: true, tokensAllowance: 1000000, tokensUsed: 0 } },
+    tg: { verified: false },
+    tgFailed: false,
+  })
+  assert.equal(stale.plan, "free（TG 未验证）", "上游说未验证就是未验证")
+  assert.ok(!stale.windows.some((w) => w.limit === 1000000), "不得再报 1M 额度窗口")
+  assert.ok(stale.windows.some((w) => /未解锁/.test(w.name)))
+})
+
+test("buildUsage 已验证但上游没给额度数字时不得返回空窗口（R18-3）", async () => {
+  const { buildUsage } = await import("../src/usage.mjs")
+  // 1M 额度耗尽那天实测：tg 成功、verified:true、tokens_allowance 缺省 → 旧分支全落空，windows=[]，
+  // 宿主卡面什么都不显示。
+  const noNumber = buildUsage({
+    auth: { key: "fm_" + "e".repeat(40), metadata: {} },
+    tg: { verified: true },
+    tgFailed: false,
+  })
+  assert.equal(noNumber.windows.length, 1, "必须有且只有一条如实说明")
+  assert.match(noNumber.windows[0].name, /状态读取失败/)
+  assert.match(noNumber.windows[0].display, /没有返回额度数字/)
+  assert.equal(noNumber.windows[0].used, undefined, "没有 used 就不许填 0（§4）")
+})
+
 test("checkin 一律不替凭据下失效判决：瞬时失败/未验证/本地读不到 key 都 kept", async () => {
   const { createCheckinHook } = await import("../src/checkin.mjs")
   const auth = { key: "fm_" + "c".repeat(40), metadata: {} }

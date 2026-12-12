@@ -19,7 +19,10 @@ export function buildUsage({ auth, tg, tgFailed = false } = {}) {
   const windows = []
   const allowance = Number(tg?.tokens_allowance ?? meta.tokensAllowance ?? 0)
   const used = Number(tg?.tokens_used ?? meta.tokensUsed ?? 0)
-  const verified = tg?.verified === true || meta.tgVerified === true
+  // R18-2: 上游此刻的答案压过存档。旧写法 `tg?.verified === true || meta.tgVerified === true` 让
+  // meta 里那次旧验证永久生效：上游明确回 verified:false（换绑/撤销）后，卡面仍显示「已解锁 1M/月」。
+  // tg 读成功就以 tg 为准，只有 tg 失败（拿不到答案）才回退到 meta。
+  const verified = tg ? tg.verified === true : meta.tgVerified === true
 
   if (verified && allowance > 0) {
     windows.push({
@@ -44,13 +47,18 @@ export function buildUsage({ auth, tg, tgFailed = false } = {}) {
       unit: "tokens",
       display: "在 Telegram 里验证一次即解锁 1,000,000 tokens/月（工具 unlock 给深链）",
     })
-  } else if (verified && tgFailed) {
-    // 已验证但额度读不到（tg 失败且 meta 无 allowance）：别静默返回空窗口，
-    // 如实报「状态读取失败」，否则用户看不到任何额度信息（上轮生产探针实证 windows=[]）。
+  } else {
+    // R18-3: 走到这里 = 上游说已验证，但**没有可用的额度数字**（tg 没给 tokens_allowance，
+    // meta 也没有）。旧写法把这条分支钉在 `verified && tgFailed` 上，于是
+    // verified=true + tgFailed=false + allowance=0 会落空，windows 变成空数组 ——
+    // 宿主的卡面就什么都不显示（本轮 1M 额度耗尽时实测正是这条路）。
+    // 如实报「数字读不到」，措辞按 tg 是否读取失败区分。
     windows.push({
       name: "免费额度（状态读取失败）",
       unit: "tokens",
-      display: "已解锁 1M/月，但本次额度数字暂时读取失败；稍后重试，或用 status 查看",
+      display: tgFailed
+        ? "已解锁 1M/月，但本次额度数字暂时读取失败；稍后重试，或用 status 查看"
+        : "已解锁 1M/月，但上游本次没有返回额度数字；稍后重试，或用 status 查看",
     })
   }
 

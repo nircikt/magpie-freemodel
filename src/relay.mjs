@@ -413,6 +413,11 @@ function makeGate(maxInflight) {
       inflight += 1
       return makeRelease()
     }
+    // R18-1: 宿主可能交来一个**已经 abort** 的 signal（用户点了停止、回合已被 deadline 掐断、
+    // 或上游在排队期间就被取消）。`addEventListener("abort")` 对已发生的事件不会回调，
+    // 于是这个请求会一路排到 QUEUE_MAX_WAIT_MS（45 s）才以 QueueTimeoutError 收场：
+    // 用户早就放弃了，却还占着并发槽的队位。排队前先看 signal 状态，立刻退出。
+    if (signal?.aborted) throw Object.assign(new Error("aborted before queueing"), { name: "AbortError" })
     const queuedAt = Date.now()
     await new Promise((resolve, reject) => {
       const waiter = () => {
