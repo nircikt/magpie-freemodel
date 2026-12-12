@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.32 — 2026-12-12
+
+**第二十轮自检：账本锁不再同步阻塞整个插件进程；账本落盘补 0600。**
+
+`src/tools.mjs` 抢账本锁原本是：
+
+```js
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+```
+
+`Atomics.wait` 睡在主线程上，最长 8 秒（40ms × 200 轮）。另一个进程正持锁时，
+本进程里**所有**在飞的请求一起被按住 —— 别的账号的流式回答、额度刷新、GUI 卡片
+全部「没反应」，而这正是账本锁最可能出现争用的时刻（register 并发）。
+
+现在等待改成 `await new Promise(r => setTimeout(r, 40))`（`acquireLedgerLock` 变
+async，调用点 `await`）。`ledgerChain` 依然把「读-合并-原子写」串行化，幂等语义、30s
+陈旧锁清理、8s 超时 best-effort 全部保留，只是等待期间事件循环照常转。
+
+同时给账本写入补 `mode: 0o600`：`freemodel-accounts.json` 是明文 `fm_` 密钥的**唯一**
+存放处（AGENTS.md 铁律 2），原先按 umask 会落成 0644。
+
+`tests/audit-round10.test.mjs` 5 条回归（不再有 Atomics.wait / 抢锁确实 await /
+等待是定时器 / 写入 0600 / 陈旧与超时兜底还在）。`node --test` 114/114 绿。
+
 ## 0.4.31 — 2026-12-12
 
 - 修复并发排队消耗上游 TTFB 预算：拿到名额后才启动响应头计时，避免未派发就误熔断与连锁降级。

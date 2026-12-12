@@ -22,8 +22,12 @@ export const ACCOUNTS_PATH = join(CONFIG_HOME, "magpie", "freemodel-accounts.jso
 // 「读-改-写」互相覆盖（AGENTS.md 账本铁律）。原子 rename 只防写坏，不防丢失更新：
 // A 读 [old] 追加 a、B 同时读 [old] 追加 b，后写的会把先写的整条覆盖掉。
 let ledgerChain = Promise.resolve()
-const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-function acquireLedgerLock(lockPath, timeoutMs = 8000) {
+// 0.4.32：等待锁不能同步阻塞。原写法 `Atomics.wait(...)` 把**整个插件进程**的
+// 事件循环按住最长 8 秒：另一个进程正持锁时，本进程里所有在飞的请求（别的账号的
+// 流式回答、额度刷新、GUI 的卡面）一起卡住，看起来就是「插件没反应」。
+// 改成 await 定时器：同一条 ledgerChain 仍然串行，但等待期间事件循环照常跑。
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+async function acquireLedgerLock(lockPath, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     try {
@@ -40,7 +44,7 @@ function acquireLedgerLock(lockPath, timeoutMs = 8000) {
         }
       } catch { /* 锁刚被别人释放，下轮再抢 */ }
       if (Date.now() > deadline) return false // 超时则best-effort继续，绝不无限阻塞
-      sleepSync(40)
+      await sleep(40)
     }
   }
 }
@@ -50,7 +54,7 @@ async function saveLedger(saved, accountsPath) {
     const lockPath = `${accountsPath}.lock`
     let locked = false
     try {
-      locked = acquireLedgerLock(lockPath)
+      locked = await acquireLedgerLock(lockPath)
       let prev = []
       try {
         prev = JSON.parse(readFileSync(accountsPath, "utf8"))
@@ -69,7 +73,9 @@ async function saveLedger(saved, accountsPath) {
       }
       mkdirSync(dirname(accountsPath), { recursive: true })
       const tmp = `${accountsPath}.tmp-${Date.now()}-${process.pid}`
-      writeFileSync(tmp, JSON.stringify(merged, null, 2), "utf8")
+      // 账本里是**明文 fm_ 密钥**（AGENTS.md 铁律 2 的唯一存放处）：新建文件必须
+      // 0600，否则 POSIX 上按 umask 落成 0644，同机其他用户可读。
+      writeFileSync(tmp, JSON.stringify(merged, null, 2), { encoding: "utf8", mode: 0o600 })
       renameSync(tmp, accountsPath)
       return null
     } catch (error) {
