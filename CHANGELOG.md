@@ -1,3 +1,6 @@
+## 0.4.34 — 2026-12-12
+
+- R18-4：额度耗尽（上游 `free 1M tokens are used up`）翻成终局 402 `quota_exhausted`，无 Retry-After、带 `x-magpie-sign-in: kept`；真限流仍 429 `rate_limited`。测试 121/121。
 ## 0.4.33 — 2026-12-12
 
 - R18-1：预中止 signal 在排队前就退出，不等 45s 的 QUEUE_MAX_WAIT_MS（宿主停止/TTL 掐断后仍占队位）。测试 119/119。

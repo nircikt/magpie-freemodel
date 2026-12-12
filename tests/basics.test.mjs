@@ -1448,6 +1448,49 @@ test("buildUsage 已验证但上游没给额度数字时不得返回空窗口（
   assert.equal(noNumber.windows[0].used, undefined, "没有 used 就不许填 0（§4）")
 })
 
+// R18-4: quota exhaustion is terminal, not a retryable rate limit.
+test("relay 把上游额度耗尽文案翻成 402 quota_exhausted，不带 retry-after", async () => {
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_" + "q".repeat(40), metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    gateStore: () => async () => () => {},
+    fetchImpl: async () => new Response(
+      JSON.stringify({ error: { message: "Your free 1M tokens are used up. Your next free claim opens on Jan 6, 09:33 UTC", code: null } }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after": "60" } },
+    ),
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "gpt-6.2-astra", messages: [] }),
+  })
+  assert.equal(res.status, 402, "额度耗尽必须是终局 402")
+  assert.equal(res.headers.get("retry-after"), null, "额度耗尽不得带 Retry-After")
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  const body = await res.json()
+  assert.equal(body.error.code, "quota_exhausted")
+  assert.equal(body.error.quotaExhausted, true)
+  assert.match(body.error.message, /next free claim opens/)
+})
+
+test("relay 真限流仍保留 429 rate_limited + Retry-After（R18-4 不误伤）", async () => {
+  const relay = createRelay({
+    getAuth: async () => ({ key: "fm_" + "r".repeat(40), metadata: {} }),
+    sleepImpl: async () => {},
+    cooldownStore: new Map(),
+    gateStore: () => async () => () => {},
+    fetchImpl: async () => new Response(
+      JSON.stringify({ error: { message: "rate limit exceeded: 30 requests per minute", code: "rate_limit" } }),
+      { status: 429, headers: { "content-type": "application/json" } },
+    ),
+  })
+  const res = await relay("https://freemodel.in/v1/chat/completions", {
+    method: "POST", body: JSON.stringify({ model: "gpt-6.2-astra", messages: [] }),
+  })
+  assert.equal(res.status, 429)
+  assert.equal((await res.json()).error.code, "rate_limited")
+  assert.ok(Number(res.headers.get("retry-after")) > 0)
+})
+
 test("checkin 一律不替凭据下失效判决：瞬时失败/未验证/本地读不到 key 都 kept", async () => {
   const { createCheckinHook } = await import("../src/checkin.mjs")
   const auth = { key: "fm_" + "c".repeat(40), metadata: {} }

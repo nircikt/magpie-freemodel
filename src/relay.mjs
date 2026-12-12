@@ -34,6 +34,7 @@ export const CODES = Object.freeze({
   upstreamBusy: "upstream_busy",
   upstreamUnstable: "upstream_unstable",
   rateLimited: "rate_limited",
+  quotaExhausted: "quota_exhausted",
   invalidRequest: "invalid_request",
   notImplemented: "not_implemented",
   clientCanceled: "client_canceled",
@@ -889,6 +890,22 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         )
       }
 
+      // R18-4: 额度耗尽是终局状态，跟「30 RPM 限流」不是一回事。上游 2026-12-12 的文案
+      // 「Your free 1M tokens are used up. Your next free claim opens on ...」被旧代码一律映射成
+      // 429 rate_limited + retry_after，宿主看到限流会继续重试，白等 60 秒也拿不到 token。
+      // 用文案识别成 quota_exhausted，并给出上游明示的下次开放时间；不带 retry_after。
+      const quotaExhausted = /free 1m tokens are used up|tokens are used up|free quota (?:has been )?exhausted|next free claim opens/i.test(message)
+      if (quotaExhausted) {
+        const res402 = errorResponse(402, CODES.quotaExhausted, `FreeModel 免费额度已用完：${message}`, {
+          quotaExhausted: true,
+        })
+        // 402 不是 429，errorResponse 不会自动塞 retry-after；显式删掉上游可能带的头，
+        // 免得宿主照着重试（quota 是终局，只有下次 claim 日才有意义）。
+        res402.headers.delete("retry-after")
+        res402.headers.set("x-magpie-sign-in", "kept")
+        return res402
+      }
+
       if (res.status === 429) {
         return errorResponse(429, CODES.rateLimited, `FreeModel 限流（免费档 30 RPM / 400K TPM / 3 并发）：${message}`, {
           retry_after: Number(res.headers.get("retry-after")) || 5,
@@ -896,7 +913,10 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       }
 
       if (res.status === 402) {
-        return errorResponse(429, CODES.rateLimited, `FreeModel 额度不足：${message}`, { retry_after: 60 })
+        return errorResponse(402, CODES.quotaExhausted, `FreeModel 额度不足：${message}`, {
+          xMagpieSignIn: "kept",
+          quotaExhausted: true,
+        })
       }
 
       return jsonResponse(res.status, parsed ?? { error: { message, type: "freemodel_error", code: "upstream_error" } })
