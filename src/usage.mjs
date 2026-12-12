@@ -18,20 +18,30 @@ export function buildUsage({ auth, tg, tgFailed = false } = {}) {
   const meta = metaOf(auth)
   const windows = []
   const allowance = Number(tg?.tokens_allowance ?? meta.tokensAllowance ?? 0)
-  const used = Number(tg?.tokens_used ?? meta.tokensUsed ?? 0)
+  // R19-4：厂商没报 tokens_used 时绝不填 0（0=已用尽，会让耗尽账号被排到队首）。
+  const rawUsed = tg?.tokens_used ?? meta.tokensUsed
+  const usedFinite = Number.isFinite(Number(rawUsed)) && String(rawUsed ?? "").trim() !== ""
+  const used = usedFinite ? Number(rawUsed) : null
   // R18-2: 上游此刻的答案压过存档。旧写法 `tg?.verified === true || meta.tgVerified === true` 让
   // meta 里那次旧验证永久生效：上游明确回 verified:false（换绑/撤销）后，卡面仍显示「已解锁 1M/月」。
   // tg 读成功就以 tg 为准，只有 tg 失败（拿不到答案）才回退到 meta。
   const verified = tg ? tg.verified === true : meta.tgVerified === true
 
-  if (verified && allowance > 0) {
+  if (verified && allowance > 0 && usedFinite && used != null) {
     windows.push({
       name: "免费额度（每 30 天）",
-      used: Math.min(100, (used / allowance) * 100),
-      amount: used,
+      used: Math.min(100, (Math.max(0, used) / allowance) * 100),
+      amount: Math.max(0, used),
       limit: allowance,
       unit: "tokens",
       display: `${fmt(Math.max(0, allowance - used))} / ${fmt(allowance)} 剩余`,
+    })
+  } else if (verified && allowance > 0) {
+    windows.push({
+      name: "免费额度（每 30 天）",
+      limit: allowance,
+      unit: "tokens",
+      display: `${fmt(allowance)} / ${fmt(allowance)} 剩余（本次未读到已用量）`,
     })
   } else if (!verified && tgFailed) {
     // tg 读取失败 ≠ 未验证：别把已验证账号误报成「未解锁」（与 statusInfo 的 quotaReadFailed 一致）

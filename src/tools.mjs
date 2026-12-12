@@ -28,6 +28,8 @@ let ledgerChain = Promise.resolve()
 // 改成 await 定时器：同一条 ledgerChain 仍然串行，但等待期间事件循环照常跑。
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 async function acquireLedgerLock(lockPath, timeoutMs = 8000) {
+  // R19-6: 抢锁前先建父目录；原写法在全新 XDG 目录下直接 ENOENT，账本永远写不进去。
+  mkdirSync(dirname(lockPath), { recursive: true })
   const deadline = Date.now() + timeoutMs
   for (;;) {
     try {
@@ -155,11 +157,13 @@ export async function statusInfo({ fetchImpl = globalThis.fetch, store = readSto
   }
 
   let models = null
+  let keyValid = false
   try {
     // 带 key 读取账号可用目录；匿名端点返回的是公开目录，不代表账号权益。
     if (key) {
       const vr = await client.validateKey(key)
-      models = vr?.ok ? vr.models : null
+      keyValid = vr?.ok === true
+      models = keyValid ? vr.models : null
     }
   } catch {
     models = null
@@ -174,6 +178,7 @@ export async function statusInfo({ fetchImpl = globalThis.fetch, store = readSto
   const remaining = Number.isFinite(allowance) && Number.isFinite(used) ? Math.max(0, allowance - used) : NaN
   const out = {
     signedIn: true,
+    keyValid,
     site: ORIGIN,
     email: emailOf(auth) || undefined,
     uid: uidOf(auth) || undefined,

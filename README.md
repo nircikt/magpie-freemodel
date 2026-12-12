@@ -138,7 +138,7 @@ referral code=FM-XXXXXX  # 把本账号绑定到别人的邀请码（注册时�
 
 ```bash
 node scripts/check.mjs                       # 交付前契约自检（32 项：manifest/图标/单工厂/模型声明/工具 schema/无本机路径/无明文密钥）
-node --test --test-timeout=40000             # 55 条回归单测（relay 错误映射、max_tokens 兜底、目录缓存、usage 缓存、register 分批、stream_options 注入）
+node --test --test-timeout=40000             # 121 条回归单测（relay 错误映射、max_tokens 兜底、目录缓存、usage 缓存、register 分批、stream_options 注入）
 node scripts/live-check.mjs <session.json>   # 真实站点跑：拼图→登录→Key→status/unlock/usage/referral/keys，
                                              # 再真跑 relay /v1/models 与 /v1/chat/completions（含流内 usage 校验）
 ```

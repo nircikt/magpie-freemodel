@@ -1,3 +1,9 @@
+# Changelog
+
+## 0.4.35 - 2026-12-12
+
+- R19 全面自检修复批次。
+
 ## 0.4.34 — 2026-12-12
 
 - R18-4：额度耗尽（上游 `free 1M tokens are used up`）翻成终局 402 `quota_exhausted`，无 Retry-After、带 `x-magpie-sign-in: kept`；真限流仍 429 `rate_limited`。测试 121/121。

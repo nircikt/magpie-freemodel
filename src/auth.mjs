@@ -106,7 +106,8 @@ export async function loginWithKey({ key, fetchImpl = globalThis.fetch }) {
     expires: 0,
     accountId: keyLabel(clean),
     metadata: {
-      apiKey: clean,
+      // R19-3: 顶层 key 已是权威，不再把明文密钥复制进 metadata。
+      // apiKey: clean,
       plan: "free",
       models: check.models.length,
       savedAt: new Date().toISOString(),
@@ -141,7 +142,8 @@ export async function loginWithPassword({ email, password, fetchImpl = globalThi
     accountId: mail,
     metadata: {
       email: mail,
-      apiKey: key,
+      // R19-3: 顶层 key 已是权威，不再把明文密钥复制进 metadata。
+      // apiKey: key,
       cookies: client.cookies(),
       ...(uidFromStart(link?.start) ? { uid: uidFromStart(link?.start) } : {}),
       ...(link ? { tgVerifyUrl: link.url, tgStart: link.start, tgBot: link.bot } : {}),
@@ -179,7 +181,8 @@ export async function registerAccount({ name, email, password, phone = "", fetch
     accountId: mail,
     metadata: {
       email: mail,
-      apiKey: key,
+      // R19-3: 顶层 key 已是权威，不再把明文密钥复制进 metadata。
+      // apiKey: key,
       cookies: client.cookies(),
       ...(uidFromStart(link?.start) ? { uid: uidFromStart(link?.start) } : {}),
       ...(link ? { tgVerifyUrl: link.url, tgStart: link.start, tgBot: link.bot } : {}),
@@ -266,7 +269,8 @@ export async function loginWithCookies({ cookies, fetchImpl = globalThis.fetch }
     accountId: email || keyLabel(key),
     metadata: {
       ...(email ? { email } : {}),
-      apiKey: key,
+      // R19-3: 顶层 key 已是权威，不再把明文密钥复制进 metadata。
+      // apiKey: key,
       cookies: client.cookies(),
       ...(uidFromStart(link?.start) ? { uid: uidFromStart(link?.start) } : {}),
       authVia: "browser",

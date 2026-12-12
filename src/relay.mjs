@@ -51,10 +51,12 @@ function jsonResponse(status, payload, headers = {}) {
 // 重包 body 时必须去掉上游的长度/传输编码头：注入降级说明帧或看门狗错误帧后字节数已变，
 // 保留 content-length 会让客户端按旧长度截断（或直接报错），transfer-encoding 同理会自相矛盾。
 // dsh-plugin-dev §4：任何读/改 body 后重建 Response 的路径都要删这类头。
+// R19-2：undici 会解压 body 但保留 content-encoding，下游再解压一次整条流必炸。
 function rewrapHeaders(res) {
   const h = new Headers(res.headers)
   h.delete("content-length")
   h.delete("transfer-encoding")
+  h.delete("content-encoding")
   return h
 }
 
@@ -258,7 +260,7 @@ function withRelease(res, release) {
       }
     },
   })
-  return new Response(stream, { status: res.status, headers: res.headers })
+  return new Response(stream, { status: res.status, headers: rewrapHeaders(res) })
 }
 
 // 模型级过载熔断：ES module 单实例，状态放模块级才能跨请求共享
@@ -675,7 +677,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
           const wait = attempt === 1 ? 600 : 1800
           note(`FreeModel 建连被重置（第 ${attempt} 次，${text}），${wait}ms 后重试`)
           await sleep(wait)
-          return send(attempt + 1)
+          return send(attempt + 1, depth)
         }
         note(`FreeModel 连接失败：${text}`)
         return errorResponse(
@@ -772,7 +774,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
             outBody = JSON.stringify(currentBody)
           }
           await sleep(1200)
-          return send(attempt + 1)
+          return send(attempt + 1, depth)
         }
         return errorResponse(
           429,
@@ -822,7 +824,7 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         const wait = attempt === 1 ? 1200 : 2500
         note(`FreeModel 上游 ${res.status}（${code || "5xx"}）零输出：${message}，${wait}ms 后重试（第 ${attempt} 次）`)
         await sleep(wait)
-        return send(attempt + 1)
+        return send(attempt + 1, depth)
       }
       if (upstreamSaysRetry) {
         note(`FreeModel 上游 ${res.status} 连续 ${attempt} 次拒绝：${message}`)
@@ -907,16 +909,25 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
       }
 
       if (res.status === 429) {
+        const raRaw = String(res.headers.get("retry-after") ?? "").trim()
+        const raSeconds = /^\d+(?:\.\d+)?$/u.test(raRaw)
+          ? Number(raRaw)
+          : Number.isFinite(Date.parse(raRaw))
+            ? Math.max(0, (Date.parse(raRaw) - Date.now()) / 1000)
+            : 5
         return errorResponse(429, CODES.rateLimited, `FreeModel 限流（免费档 30 RPM / 400K TPM / 3 并发）：${message}`, {
-          retry_after: Number(res.headers.get("retry-after")) || 5,
+          retry_after: Math.min(300, Math.max(1, raSeconds || 5)),
         })
       }
 
       if (res.status === 402) {
-        return errorResponse(402, CODES.quotaExhausted, `FreeModel 额度不足：${message}`, {
-          xMagpieSignIn: "kept",
+        const res402 = errorResponse(402, CODES.quotaExhausted, `FreeModel 额度不足：${message}`, {
           quotaExhausted: true,
         })
+        // R19-5: kept 必须写响应头，宿主不读 body 里的 xMagpieSignIn。
+        res402.headers.delete("retry-after")
+        res402.headers.set("x-magpie-sign-in", "kept")
+        return res402
       }
 
       return jsonResponse(res.status, parsed ?? { error: { message, type: "freemodel_error", code: "upstream_error" } })
@@ -938,28 +949,27 @@ export function createCatalog({ fetchImpl = globalThis.fetch, ttlMs = 10 * 60_00
         headers: { authorization: `Bearer ${key}`, accept: "application/json", "user-agent": `magpie-freemodel/${PLUGIN_VERSION}` },
       })
       if (!res.ok) {
-        cache = { ...cache, at: now(), key, failed: true }
+        cache = { ...cache, at: now(), key, failed: true, models: cache.key === key ? cache.models : undefined }
         return cache.models
       }
       const json = await res.json()
       const list = Array.isArray(json?.data) ? json.data : []
-      const out = {}
+      const out = Object.create(null)
       for (const m of list) {
         const entry = modelEntryFromApi(m)
-        if (entry) out[entry.id] = entry
+        if (entry && !["__proto__", "prototype", "constructor"].includes(entry.id)) out[entry.id] = entry
       }
       if (Object.keys(out).length > 0) {
         cache = { at: now(), models: out, key, failed: false }
         return out
       }
-      cache = { ...cache, at: now(), key, failed: true }
+      cache = { ...cache, at: now(), key, failed: true, models: cache.key === key ? cache.models : undefined }
       return cache.models
     } catch {
-      cache = { ...cache, at: now(), key, failed: true }
+      cache = { ...cache, at: now(), key, failed: true, models: cache.key === key ? cache.models : undefined }
       return cache.models
     }
   }
-
   async function read(key) {
     if (!key) return null
     const ttl = cache.failed ? failTtlMs : ttlMs

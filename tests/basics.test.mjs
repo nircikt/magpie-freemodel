@@ -1042,9 +1042,9 @@ test("账号标识不含密钥原文：拿不到邮箱时用不可逆指纹", as
   assert.equal(auth.accountId, label)
   assert.ok(!auth.accountId.includes(KEY.slice(0, 12)), "accountId 不得含 key 前 12 字符")
   assert.ok(!auth.accountId.includes(KEY.slice(-8)), "accountId 不得含 key 尾 8 字符")
-  // key 本身仍必须完整保留在 key/metadata.apiKey（认证要用）
+  // 顶层 key 完整保留；R19-3 起不再把明文密钥复制进 metadata。
   assert.equal(auth.key, KEY)
-  assert.equal(auth.metadata.apiKey, KEY)
+  assert.equal(auth.metadata.apiKey, undefined)
 })
 
 test("浏览器登录取不到邮箱时也不把完整 key 当账号标识", async () => {
