@@ -453,7 +453,10 @@ function gateFor(accountKey, maxInflight) {
   return acquire
 }
 
-export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null, maxInflight = 3, cooldownStore = GLOBAL_COOLDOWN, gateStore = null } = {}) {
+export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), onEvent = null, maxInflight = 3, cooldownStore = GLOBAL_COOLDOWN, gateStore = null, ttfbMs = 25_000 } = {}) {
+  // Stream-only header watchdog, overridable so tests can prove the choice without waiting 25 s.
+  // Non-positive / non-finite falls back to the default (an empty option is not "0 = disabled").
+  const TTFB_LIMIT_MS = Number.isFinite(Number(ttfbMs)) && Number(ttfbMs) > 0 ? Number(ttfbMs) : 25_000
   const note = (message, level = "warn") => {
     try {
       onEvent?.(message, level)
@@ -599,19 +602,27 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         return errorResponse(503, CODES.upstreamUnavailable, `等待上游并发名额失败：${error?.message ?? error}`)
       }
       // 上游计时只覆盖实际派发后的等待，不把本地排队算成模型过载。
-      const TTFB_MS = 25_000
-      const ttfb = new AbortController()
-      const ttfbTimer = setTimeout(
-        () => ttfb.abort(Object.assign(new Error(`等待上游响应头超过 ${TTFB_MS / 1000}s`), { name: "TTFBTimeout" })),
-        TTFB_MS,
-      )
+      // The TTFB watchdog only exists for streaming: an SSE call must send response headers before
+      // it can stream, so 25 s of silence really is a hang. A NON-stream call produces the entire
+      // answer before sending headers (the file budget above records 40 s for astra), so arming
+      // 25 s there aborted healthy answers, cooled the model down for 90 s and re-sent the whole
+      // prompt to a fallback model — double generation for one answer (audit R17-1).
+      const TTFB_MS = TTFB_LIMIT_MS
+      const ttfb = stream ? new AbortController() : null
+      const ttfbTimer = ttfb
+        ? setTimeout(
+          () => ttfb.abort(Object.assign(new Error(`等待上游响应头超过 ${TTFB_MS / 1000}s`), { name: "TTFBTimeout" })),
+          TTFB_MS,
+        )
+        : null
       ttfbTimer?.unref?.()
-      const signals = [ttfb.signal]
+      const signals = []
+      if (ttfb) signals.push(ttfb.signal)
       if (signal) signals.push(signal)
       if (!stream && typeof AbortSignal?.timeout === "function") signals.push(AbortSignal.timeout(NONSTREAM_TIMEOUT_MS))
       const upstreamSignal = typeof AbortSignal?.any === "function"
-        ? AbortSignal.any(signals)
-        : (signal ?? ttfb.signal)
+        ? (signals.length ? AbortSignal.any(signals) : undefined)
+        : (signal ?? ttfb?.signal)
       try {
         res = await fetchImpl(`${BASE}/chat/completions${search}`, {
           method: "POST",
@@ -689,11 +700,25 @@ export function createRelay({ getAuth, fetchImpl = globalThis.fetch, catalog, sl
         bodyTimer?.unref?.()
       })
       const bodyResult = await Promise.race([
-        res.text().then((t) => ({ text: t })).catch(() => ({ text: "" })),
+        // Keep the read error. Swallowing it into "" made a 200 whose body died mid-transfer look
+        // like a successful empty answer: no error branch fires and the 200 falls through below
+        // (audit R17-2 — the A1 disaster the file's own error rules forbid).
+        res.text().then((t) => ({ text: t })).catch((e) => ({ text: "", readError: e })),
         bodyGuard,
       ])
       clearTimeout(bodyTimer)
       release?.()
+      if (bodyResult.readError) {
+        const why = String(bodyResult.readError?.message ?? bodyResult.readError)
+        note(`模型 ${model} 响应体读取中断（${res.status}）：${why}`)
+        return busyResponse(
+          stream,
+          503,
+          CODES.upstreamReset,
+          `FreeModel 上游回了响应头但响应体传输中断（${why}）；这是连接问题，不是账号或插件问题，重试一次通常就好`,
+          { retry_after: 5 },
+        )
+      }
       if (bodyResult.__timeout) {
         cooldown.set(model, Date.now() + COOLDOWN_MS)
         note(`模型 ${model} 错误体读取超 ${ERROR_BODY_MS / 1000}s（${res.status}），按过载熔断`)

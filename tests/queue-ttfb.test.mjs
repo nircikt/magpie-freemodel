@@ -36,7 +36,7 @@ test('queue wait does not consume upstream TTFB budget', async () => {
   })
 })
 
-test('genuine upstream TTFB timeout still aborts and releases every slot', async () => {
+test('genuine upstream TTFB timeout still aborts a STREAM request and releases every slot', async () => {
   await withFastTtfb(async () => {
     let calls = 0, releases = 0
     const relay = createRelay(options({
@@ -51,13 +51,40 @@ test('genuine upstream TTFB timeout still aborts and releases every slot', async
     // Keep the process alive while the production timeout is unref'ed.
     const keepAlive = setInterval(() => {}, 1000)
     try {
-      const res = await relay(url, request)
-      assert.equal(res.status, 504)
+      // Streaming is where a missing response header really is a hang: SSE must send headers
+      // before it can stream. A stream request reports the error as a 200 SSE error frame.
+      const res = await relay(url, { ...request, body: JSON.stringify({ model: 'claude-haiku-5.5', stream: true, messages: [{ role: 'user', content: 'hi' }] }) })
+      assert.equal(res.status, 200)
+      assert.match(await res.text(), /upstreamBusy|没有返回响应头/)
       assert.ok(calls >= 1)
       assert.equal(releases, calls)
     } finally { clearInterval(keepAlive) }
   })
 })
+
+// R17-1: a NON-stream call produces the whole answer before sending headers (astra measured 40 s),
+// so a 25 s header watchdog there aborted healthy answers, cooled the model down 90 s and re-sent
+// the entire prompt to a fallback (double generation). The watchdog is stream-only now.
+test('a slow non-stream answer is not mistaken for a TTFB timeout', async () => {
+  const cooldown = new Map()
+  let calls = 0
+  const relay = createRelay(options({
+    cooldownStore: cooldown,
+    ttfbMs: 30,                                   // 30 ms header budget, stream-only
+    gateStore: () => async () => () => {},
+    fetchImpl: async () => {
+      calls++
+      await delay(120)                            // headers arrive AFTER the 30 ms budget
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'healthy slow answer' } }] }), { headers: { 'content-type': 'application/json' } })
+    },
+  }))
+  const res = await relay(url, request)
+  assert.equal(res.status, 200)
+  assert.equal(calls, 1, 'a healthy slow non-stream answer must not trigger a fallback re-send')
+  assert.equal(cooldown.size, 0, 'and must not cool the model down')
+  assert.match(await res.text(), /healthy slow answer/)
+})
+
 
 test('queue failure never arms an upstream TTFB timer', async () => {
   const native = globalThis.setTimeout
@@ -73,4 +100,23 @@ test('queue failure never arms an upstream TTFB timer', async () => {
     assert.equal(calls, 0)
     assert.equal(timers, 0)
   } finally { globalThis.setTimeout = native }
+})
+
+// R17-2: a 200 whose body dies mid-transfer used to be swallowed into "" and fall through as a
+// successful EMPTY answer (the A1 disaster). It must be reported as a reset, not a 200.
+test('a 200 whose body breaks mid-transfer is reported, never returned as an empty answer', async () => {
+  const relay = createRelay(options({
+    gateStore: () => async () => () => {},
+    fetchImpl: async () => new Response(
+      new ReadableStream({
+        pull(controller) { controller.error(new Error('terminated: socket hang up mid-body')) },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ),
+  }))
+  const res = await relay(url, request)
+  assert.notEqual(res.status, 200, 'a broken body must not surface as a successful 200')
+  assert.equal(res.status, 503)
+  const text = await res.text()
+  assert.match(text, /upstreamReset|中断/)
 })
