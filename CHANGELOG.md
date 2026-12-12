@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.36 - 2026-12-12
+
+- 图标换成 freemodel.in 官网 rel=icon 原图（橙色 F），替换自绘的 FM 渐变方块；package.json magpie.icon 与 src/context.mjs ICON 同步。
+
 ## 0.4.35 - 2026-12-12
 
 - R19 全面自检修复批次。
